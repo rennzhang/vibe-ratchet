@@ -35,7 +35,12 @@ function comparisonBase(root: string, ref: string | undefined): string {
     try {
       return gitRead(root, ["rev-parse", "--verify", "HEAD"]).trim();
     } catch {
-      throw new InvalidBaseError("repository has no HEAD commit yet");
+      // Only an unborn branch has an empty baseline. A broken HEAD must fail.
+      const branch = gitRead(root, ["symbolic-ref", "HEAD"]).trim();
+      if (!branch.startsWith("refs/heads/") || gitRead(root, ["for-each-ref", "--format=%(refname)", branch]).trim()) {
+        throw new InvalidBaseError("Cannot resolve HEAD");
+      }
+      return gitRead(root, ["hash-object", "-t", "tree", "--stdin"], {}, "").trim();
     }
   }
   try {
@@ -127,4 +132,42 @@ export function changedFiles(base: string | undefined, root: string, staged = fa
     if (!current || current.status === "D") changes.set(file, { status: current ? "M" : "?", path: file });
   }
   return { baseline, target: "worktree", changes: [...changes.values()].sort((left, right) => left.path.localeCompare(right.path)) };
+}
+
+// Keep pathspecs literal. Only a possible move needs the other side of the repository diff.
+export function selectedFiles(files: readonly string[], root: string): ChangeSet {
+  const baseline = comparisonBase(root, undefined);
+  const selected = new Set<string>();
+  for (const file of files) {
+    const relative = path.relative(root, path.resolve(root, file)).split(path.sep).join("/");
+    if (!relative || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) {
+      throw new Error("Expected a file inside the repository: " + JSON.stringify(file));
+    }
+    if (lstatSync(path.join(root, relative), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error("Expected a file, got a directory: " + JSON.stringify(file));
+    }
+    selected.add(relative);
+  }
+  const names = [...selected];
+  const changes = new Map<string, Change>();
+  for (let offset = 0; offset < names.length; offset += 128) {
+    const paths = names.slice(offset, offset + 128);
+    if (gitRead(root, ["ls-files", "--unmerged", "-z", "--", ...paths])) {
+      throw new InvalidBaseError("Resolve Git conflicts before running the check");
+    }
+    const tracked = gitRead(root, [...diff, "--no-renames", baseline, "--", ...paths]);
+    for (const change of parseChanges(tracked)) changes.set(change.path, change);
+    const untracked = gitRead(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...paths]);
+    for (const file of untracked.split("\0").slice(0, -1)) {
+      if (changes.get(file)?.status === "D" || !changes.has(file)) {
+        changes.set(file, { status: changes.has(file) ? "M" : "?", path: file });
+      }
+    }
+  }
+  const additions = [...changes.values()].some(change => change.status === "A" || change.status === "?");
+  if (additions && gitRead(root, [...diff, "--no-renames", "--diff-filter=D", baseline, "--"])) {
+    const full = changedFiles(undefined, root);
+    return { ...full, changes: full.changes.filter(change => selected.has(change.path)) };
+  }
+  return { baseline, target: "worktree", changes: [...changes.values()].sort((a, b) => a.path.localeCompare(b.path)) };
 }

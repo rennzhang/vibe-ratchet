@@ -1,6 +1,6 @@
 {
   "name": "vibe-ratchet",
-  "version": "0.1.0",
+  "version": "0.3.0-dev.2",
   "description": "Keep oversized files from growing. Git-based line limits for people and coding agents.",
   "license": "MIT",
   "type": "module",
@@ -8,7 +8,10 @@
   "keywords": ["git", "lint", "ratchet", "code-quality", "cli"],
   "engines": { "node": ">=22.20.0" },
   "bin": { "vibe-ratchet": "dist/cli.js" },
-  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./omp": { "types": "./dist/adapters/omp-extension.d.ts", "default": "./dist/adapters/omp-extension.js" }
+  },
   "types": "dist/index.d.ts",
   "files": ["dist"],
   "scripts": {

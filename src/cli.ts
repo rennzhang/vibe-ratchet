@@ -1,23 +1,92 @@
 #!/usr/bin/env node
+import { homedir } from "node:os";
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
-import { changedFiles, formatRatchetHuman, lineRatchet, resolveRepoRoot } from "./index.js";
+import { printLogs, record } from "./log.js";
+import { changedFiles, formatRatchetHuman, lineRatchet, resolveRepoRoot, selectedFiles } from "./index.js";
 
-const usage = `Usage: vibe-ratchet [--staged | --base <ref>] [--cwd <dir>] [--json]
+const usage = `Usage: vibe-ratchet [--files <path>... | --staged | --base <ref>] [--cwd <dir>] [--json]
   (default)       Compare the working tree, including untracked files, with HEAD
+  --files         Check only the listed working files (relative to --cwd or the current directory)
   --staged        Compare the index with HEAD
   --base <ref>    Compare HEAD with its merge base with <ref>
   --limit <n>     Override all limits for a working tree check (default 800)
   --cwd <dir>     Run in another repository
   --json          Print structured results (also --format human|json)
-  -h, --help      Show this help`;
+  -h, --help      Show this help
 
-function run(argv: string[]): number {
+  refactor (default) blocks growth of oversized files. safe warns on that growth.
+  Both modes block new oversized files and first crossings.
+  vibe-ratchet config [--global | --cwd <dir>]   Show effective policy and mode source
+  vibe-ratchet config [--global] mode [safe|refactor]   Read or set your repository or user mode
+  vibe-ratchet config [--global] --unset mode    Restore inherited mode
+  vibe-ratchet stats [--cwd <dir>] [--days <1-30>] [--json]   Summarize local checks (default 7 UTC days)
+  vibe-ratchet logs [--cwd <dir>] [--limit <1-500>] [--json]   Recent local checks, newest first
+  vibe-ratchet init | doctor | uninstall [--global | --cwd <dir>] [--all | --agents | --agent <name> | --git | --ci <provider>]
+  --global        Manage user integrations outside a project. Global Git requires named hooks.
+  --agents        Select detected agents for installation, all four for doctor or uninstall.
+  Agents: codex, claude, antigravity, omp. CI: github, gitlab. Combine stages or repeat selectors.
+  vibe-ratchet hook <codex|claude|antigravity>   Read a native Stop event from stdin`;
+
+async function run(argv: string[], origin: "cli" | "global" | "project" = "cli"): Promise<number> {
+  const started = performance.now();
+  let check: { root: string; stage: "staged" | "base" | "files" | "worktree" } | undefined;
   let json = argv.includes("--json") || argv.includes("--format=json") || argv[argv.indexOf("--format") + 1] === "json";
   try {
-    const { values } = parseArgs({
+    const action = argv[0];
+    if (action === "config" && !argv.includes("--help") && !argv.includes("-h")) {
+      const { configure } = await import("./configure.js");
+      configure(argv.slice(1));
+      return 0;
+    }
+    if (action === "stats" && !argv.includes("--help") && !argv.includes("-h")) {
+      const { values } = parseArgs({ args: argv.slice(1), options: {
+        cwd: { type: "string" }, days: { type: "string" }, json: { type: "boolean" },
+      } });
+      const { printStats } = await import("./stats.js");
+      printStats(values.cwd, Number(values.days ?? 7), values.json);
+      return 0;
+    }
+    if (action === "logs" && !argv.includes("--help") && !argv.includes("-h")) {
+      const { values } = parseArgs({ args: argv.slice(1), options: {
+        cwd: { type: "string" }, limit: { type: "string" }, json: { type: "boolean" },
+      } });
+      printLogs(values.cwd, Number(values.limit ?? 20), values.json);
+      return 0;
+    }
+    if (action === "hook" && !argv.includes("--help") && !argv.includes("-h")) {
+      if (argv.length === 3 && argv[1] === "git" && argv[2] === "--global") {
+        return run(["--staged"], "global");
+      }
+      const { runHook } = await import("./hooks/runner.js");
+      return runHook(argv.slice(1));
+    }
+    if (action === "init" || action === "doctor" || action === "uninstall") {
+      if (argv.includes("--help") || argv.includes("-h")) {
+        console.log(usage);
+        return 0;
+      }
+      const args = argv.slice(1);
+      const global = args.includes("--global");
+      if (global) args.splice(args.indexOf("--global"), 1);
+      const index = args.findIndex(arg => arg === "--cwd" || arg.startsWith("--cwd="));
+      let cwd = process.cwd();
+      if (index >= 0) {
+        if (global) throw new Error("Choose --global or --cwd");
+        const flag = args.splice(index, 1)[0];
+        const value = flag === "--cwd" ? args.splice(index, 1)[0] : flag.slice(6);
+        if (!value) throw new Error("--cwd needs a directory");
+        cwd = value;
+      }
+      const { setup } = await import("./setup/index.js");
+      return await setup(action, args, global ? homedir() : resolveRepoRoot(cwd), global);
+    }
+    const { values, positionals } = parseArgs({
+      allowPositionals: true,
       args: argv,
       options: {
-        cwd: { type: "string" }, base: { type: "string" }, staged: { type: "boolean" },
+        files: { type: "boolean" }, cwd: { type: "string" }, base: { type: "string" }, staged: { type: "boolean" },
         limit: { type: "string" }, format: { type: "string" }, json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -34,14 +103,39 @@ function run(argv: string[]): number {
     if (limit !== undefined && (values.staged || values.base !== undefined)) {
       throw new Error("--limit is only available in working tree mode");
     }
-    const root = resolveRepoRoot(values.cwd || process.cwd());
-    const scope = changedFiles(values.base, root, values.staged);
-    const result = lineRatchet(scope, root, { limit });
+    if (values.files && (values.staged || values.base !== undefined || !positionals.length)) {
+      throw new Error("--files requires working file paths and cannot be combined with --staged or --base");
+    }
+    if (!values.files && positionals.length) throw new Error("Unexpected argument: " + positionals[0]);
+    const cwd = realpathSync(values.cwd || process.cwd());
+    const root = resolveRepoRoot(cwd);
+    const stage = values.staged ? "staged" : values.base !== undefined ? "base" : values.files ? "files" : "worktree";
+    if (stage === "staged" && origin === "cli" && process.env.VIBE_RATCHET_HOOK === "project") {
+      origin = "project";
+    }
+    if (origin === "global") {
+      const { gitStage } = await import("./setup/git.js");
+      try {
+        const status = gitStage(root, true)?.status;
+        if (status === "installed" || status === "outdated") return 0;
+      } catch (error) {
+        console.error("Vibe Ratchet could not inspect the project hook:", (error as Error).message);
+      }
+    }
+    check = { root, stage };
+    const scope = values.files
+      ? selectedFiles(positionals.map(file => path.resolve(cwd, file)), root)
+      : changedFiles(values.base, root, values.staged);
+    const result = lineRatchet(scope, root, { limit, userDefaults: scope.target !== "HEAD" });
     const changedCount = scope.changes.length;
+    const outcome = !result.ok ? "fail" : result.warnings.length ? "warn" : "pass";
+    record(root, { scope: origin, started, stage, outcome, changed: changedCount, mode: result.mode, modeSource: result.modeSource,
+      violations: result.violations, warnings: result.warnings }, true);
     const payload = { ...result, root, baseline: scope.baseline, target: scope.target, changed_count: changedCount };
     console.log(json ? JSON.stringify(payload, null, 2) : formatRatchetHuman(result, { changedCount, target: scope.target }));
     return result.ok ? 0 : 1;
   } catch (error) {
+    if (check) record(check.root, { scope: origin, started, stage: check.stage, outcome: "error", error: "check" });
     const message = error instanceof Error ? error.message : String(error);
     if (json) console.log(JSON.stringify({ ok: false, error: { type: "check_error", message } }));
     else console.error("vibe-ratchet: " + message);
@@ -49,4 +143,4 @@ function run(argv: string[]): number {
   }
 }
 
-process.exitCode = run(process.argv.slice(2));
+process.exitCode = await run(process.argv.slice(2));

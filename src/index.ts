@@ -1,18 +1,16 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { gitRead, isRegularFile, treeFiles, type ChangeSet } from "./git-diff.js";
-import { policy, type RatchetOptions } from "./config.js";
+import { policy, type Mode, type RatchetOptions } from "./config.js";
 
-export { changedFiles, gitRead, InvalidBaseError, resolveRepoRoot, type Change, type ChangeSet } from "./git-diff.js";
+export { selectedFiles, changedFiles, gitRead, InvalidBaseError, resolveRepoRoot, type Change, type ChangeSet } from "./git-diff.js";
 export {
-  DEFAULT_LINE_LIMIT, DEFAULT_EXTENSIONS, DEFAULT_EXCLUDED_DIRS, InvalidRatchetConfigError,
+  DEFAULT_LINE_LIMIT, DEFAULT_MODE, type Mode, DEFAULT_EXTENSIONS, DEFAULT_EXCLUDED_DIRS, InvalidRatchetConfigError,
   loadRatchetConfig, type RatchetConfig, type RatchetOptions,
 } from "./config.js";
 
 export const RATCHET_GUIDANCE = [
-  "Remove obsolete logic and duplication first.",
-  "Extract a cohesive responsibility. Avoid deleting comments or squeezing lines to pass.",
-  "Each new file must fit its own limit. Run the same check again after refactoring.",
+  "Keep new files within their limit. Existing oversized files may stay the same size or shrink.",
 ] as const;
 
 export type RatchetViolation = {
@@ -26,6 +24,9 @@ export type RatchetViolation = {
 export type RatchetResult = {
   ok: boolean;
   limit: number;
+  mode: Mode;
+  modeSource: string;
+  warnings: RatchetViolation[];
   violations: RatchetViolation[];
   guidance?: readonly string[];
 };
@@ -36,7 +37,7 @@ export function lineCount(source: string): number {
 
 export function lineRatchet(scope: ChangeSet, root: string, options: RatchetOptions = {}): RatchetResult {
   const worktree = scope.target === "worktree";
-  const { limit, budget } = policy(root, worktree ? undefined : scope.baseline, options);
+  const { limit, budget, mode, modeSource } = policy(root, worktree ? undefined : scope.baseline, options);
   const current = scope.changes.flatMap(change => {
     if (change.status === "D") return [];
     const cap = budget(change.path);
@@ -57,19 +58,24 @@ export function lineRatchet(scope: ChangeSet, root: string, options: RatchetOpti
   const base = treeFiles(root, scope.baseline, oversized.filter(item => item.previousCap !== undefined)
     .map(item => item.original));
   const violations: RatchetViolation[] = [];
+  const warnings: RatchetViolation[] = [];
   for (const { change, lines, cap, original, previousCap } of oversized) {
     const hash = previousCap === undefined ? undefined : base.get(original);
     const before = hash ? lineCount(gitRead(root, ["cat-file", "blob", hash])) : null;
-    const allowed = before !== null && previousCap !== undefined && before > previousCap
-      ? Math.max(before, cap) : cap;
+    const legacy = before !== null && previousCap !== undefined && before > previousCap;
+    const allowed = legacy ? Math.max(before, cap) : cap;
     if (lines <= allowed) continue;
-    violations.push({
+    const findings = legacy && mode === "safe" ? warnings : violations;
+    findings.push({
       path: change.path, ...(change.old_path ? { old_path: change.old_path } : {}),
       lines, baseline_lines: before, allowed_lines: allowed, ...(cap !== limit ? { file_limit: cap } : {}),
     });
   }
   const ok = violations.length === 0;
-  return { ok, limit, violations, ...(ok ? {} : { guidance: RATCHET_GUIDANCE }) };
+  const guidance = mode === "safe"
+    ? ["Keep new and previously compliant files within their limit. Legacy growth is advisory."]
+    : RATCHET_GUIDANCE;
+  return { ok, limit, mode, modeSource, warnings, violations, ...(ok ? {} : { guidance }) };
 }
 
 export function formatRatchetGuidance(indent = "  "): string[] {
@@ -78,9 +84,9 @@ export function formatRatchetGuidance(indent = "  "): string[] {
 
 export function formatRatchetHuman(result: RatchetResult, meta?: { changedCount?: number; target?: string }): string {
   const count = meta?.changedCount === undefined ? "" : meta.changedCount + " changed paths, ";
-  const header = "vibe-ratchet " + (result.ok ? "OK" : "FAIL") + " (" + (meta?.target ?? "check") +
-    ", " + count + "default limit " + result.limit + ")";
-  if (result.ok) return header;
+  const status = !result.ok ? "FAIL" : result.warnings.length ? "WARN" : "OK";
+  const header = "vibe-ratchet " + status + " (" + (meta?.target ?? "check") +
+    ", " + result.mode + ", " + count + "default limit " + result.limit + ")";
   return [
     header,
     ...result.violations.map(item => {
@@ -90,6 +96,9 @@ export function formatRatchetHuman(result: RatchetResult, meta?: { changedCount?
       return "  " + name + origin + ": " + before + " → " + item.lines + " lines, allowed " +
         item.allowed_lines + ". Reduce by at least " + (item.lines - item.allowed_lines) + ".";
     }),
-    ...formatRatchetGuidance(),
+    ...result.warnings.map(item => "  Warning: " + JSON.stringify(item.path) + ": " +
+      item.baseline_lines + " → " + item.lines + " lines (limit " + (item.file_limit ?? result.limit) +
+      "). Consider refactoring separately."),
+    ...(result.guidance ?? []).map(line => "  " + line),
   ].join("\n");
 }

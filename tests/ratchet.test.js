@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { changedFiles, InvalidBaseError, InvalidRatchetConfigError, lineCount, lineRatchet, RATCHET_GUIDANCE } from "../dist/index.js";
 
 let root = "";
+process.env.VIBE_RATCHET_LOG = "0";
 
 function git(...args) {
   const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
@@ -32,12 +33,15 @@ function commitAll(message = "snapshot") {
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "vibe-ratchet-test-"));
+  // A global named hook still runs when a fixture redirects core.hooksPath.
+  process.env.GIT_CONFIG_GLOBAL = path.join(root, ".git", "test-global-config");
+  process.env.XDG_CONFIG_HOME = path.join(root, ".git", "test-config");
   git("init", "-q");
   git("config", "user.email", "test@example.com");
   git("config", "user.name", "Test");
   git("config", "commit.gpgsign", "false");
   git("config", "core.hooksPath", path.join(root, ".git/disabled-hooks"));
-  write(".gitkeep", "");
+  write("package.json", '{"ratchet":{"mode":"refactor"}}');
   commitAll("init");
 });
 
@@ -168,8 +172,7 @@ describe("vibe-ratchet CLI", () => {
     assert.deepEqual(human.status, 1);
     assert.ok(human.stdout.includes("vibe-ratchet FAIL"));
     assert.ok(human.stdout.includes("805 lines, allowed 800. Reduce by at least 5."));
-    assert.ok(human.stdout.includes("Extract a cohesive"));
-    assert.ok(human.stdout.includes("Avoid deleting comments"));
+    assert.ok(human.stdout.includes("Existing oversized files may stay the same size or shrink."));
 
     const jsonOut = spawnSync(process.execPath, [bin, "--cwd", root, "--format", "json"], { encoding: "utf8" });
     assert.deepEqual(jsonOut.status, 1);
@@ -182,7 +185,7 @@ describe("vibe-ratchet CLI", () => {
 
 function check(...args) {
   const result = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "../dist/cli.js"),
-    "--cwd", root, "--json", ...args], { encoding: "utf8" });
+    "--json", ...args], { cwd: root, encoding: "utf8" });
   return { status: result.status, ...JSON.parse(result.stdout) };
 }
 
@@ -292,4 +295,38 @@ test("no untrusted overrides or ambiguous comparisons", () => {
     ["--base", "HEAD", "--limit", "1000"], ["--staged", "--limit", "1000"], ["--limit", "0"]]) {
     assert.equal(check(...args).status, 2);
   }
+});
+
+test("specified files are exact, deduplicated and relative to the selected directory", () => {
+  write(".gitignore", "ignored.ts\n");
+  write("src/(1) file.ts", source(830));
+  commitAll();
+  write("src/(1) file.ts", source(831));
+  write("src/other.ts", source(900));
+  write("src/ignored.ts", source(900));
+  write("src/-flag.ts", source(900));
+  const selected = check("--cwd", path.join(root, "src"), "--files", "(1) file.ts", "(1) file.ts", "ignored.ts");
+  assert.equal(selected.changed_count, 1);
+  assert.equal(selected.violations[0].allowed_lines, 830);
+  assert.equal(check("--files", "--", "src/-flag.ts").violations[0].path, "src/-flag.ts");
+  for (const args of [[], ["../escape"], ["src"], ["--base", "HEAD", "src/other.ts"], ["--staged", "src/other.ts"]]) {
+    assert.equal(check("--files", ...args).status, 2);
+  }
+});
+
+test("specified files retain staged and unstaged rename budgets", () => {
+  write("source.ts", source(990));
+  commitAll();
+  renameSync(path.join(root, "source.ts"), path.join(root, "target.ts"));
+  write("target.ts", source(991));
+  write("unrelated.ts", source(940));
+  const inspect = () => {
+    const result = check("--files", "target.ts");
+    assert.equal(result.changed_count, 1);
+    assert.equal(result.violations[0].old_path, "source.ts");
+    assert.equal(result.violations[0].allowed_lines, 990);
+  };
+  inspect();
+  git("add", "target.ts", "source.ts");
+  inspect();
 });

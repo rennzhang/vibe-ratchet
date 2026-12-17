@@ -1,14 +1,35 @@
 # Vibe Ratchet
 
-**Keep the vibe. Stop the bloat.**
+English · [简体中文](README.zh-CN.md)
 
-Keep oversized files from growing while you work on an existing codebase. Run this in a Git repository with at least one commit.
+**Vibe Ratchet helps AI coding agents improve the code they touch, one feature or bug fix at a time.**
+
+Say you ask your agent to add a payment status filter to the orders page. It writes the same filtering logic twice, once for the order list and once for the export. The file grows from 950 to 980 lines.
+
+With the agent hook enabled, Vibe Ratchet checks the agent’s edits before it finishes. If those edits pushed a file past its allowance, the hook asks the same agent for **one repair pass**. In this case, the agent can move the shared logic into a single function. Next time the filtering rules change, **one edit keeps the list and the export in sync**.
+
+## How do improvements stick?
+
+The default `refactor` mode sets an **800-line limit** and lets oversized files shrink gradually. The orders page only needs to get back to 950 lines this time. If the agent reuses existing code and brings it down to 920, the allowance drops to 920 once that commit becomes the baseline. At 800 lines or fewer, the standard limit applies.
+
+| Change | `refactor` (default) | `safe` |
+| --- | --- | --- |
+| New file over 800 lines, including a file extracted from a larger one | Block | Block |
+| Existing file grows from 800 to 801 lines | Block | Block |
+| Existing file grows from 950 to 951 lines | Block | Warn |
+| Existing file stays at 950 lines or shrinks | Pass | Pass |
+
+The default preserves the growth rule from 0.1.0. In `refactor` mode the agent may simplify directly related code if it can verify equivalent behavior.
+
+For a repository where existing oversized files should only generate warnings, run `vibe-ratchet config mode safe` for your own local checks. To apply this to the team and CI, set `"mode": "safe"` in the project's `.ratchet.json` and land it on the base branch first. Existing explicit mode choices take precedence over the built-in default.
+
+## Quick start
+
+You can also run checks manually or block violations at pre-commit and in CI. These checks report findings and set an exit code. Run the CLI in a Git repository. Before the first commit, local checks compare against an empty tree.
 
 ```sh
 npx vibe-ratchet
 ```
-
-New files can have up to **800 lines** by default. An existing 1,200-line file can stay the same size or shrink. Once a reduction to 950 lines is in the comparison commit, growing back to 951 fails. A new file extracted from it still has to fit the 800-line limit.
 
 The tool uses Git history directly. No baseline file, account, model, or runtime npm dependencies. Requires Git and Node.js 22.20+ or a recent Bun with `path.matchesGlob` support. You can also run `bunx --bun vibe-ratchet`.
 
@@ -17,21 +38,22 @@ The tool uses Git history directly. No baseline file, account, model, or runtime
 | Command | Compared content | Rules read from |
 | --- | --- | --- |
 | `vibe-ratchet` | HEAD vs. working files including untracked, non-ignored files | Working tree |
+| `vibe-ratchet --files src/a.ts src/b.ts` | HEAD vs. only the named working files | Working tree |
 | `vibe-ratchet --staged` | HEAD vs. the exact Git index | HEAD |
 | `vibe-ratchet --base origin/main` | Common ancestor with origin/main vs. committed HEAD | Common ancestor |
 
-Use `--cwd <dir>` to check another repository. Use `--limit 600` to try a different cap in working tree mode. The other modes use the committed policy, so changing the limit in the same patch cannot excuse a violation. Land policy changes separately. A branch check measures the net change from its comparison commit, not intermediate swings.
+Use `--cwd <dir>` to check another repository. File names are literal and relative to that directory or the current directory. Use `--files -- -name.ts` for a leading dash. Use `--limit 600` to try a different cap in working tree mode. The other modes use the committed policy, so changing the limit in the same patch cannot excuse a violation. Land policy changes separately. A branch check measures the net change from its comparison commit, not intermediate swings.
 
 ```text
-vibe-ratchet FAIL (index, 1 changed paths, default limit 800)
+vibe-ratchet FAIL (index, refactor, 1 changed paths, default limit 800)
   "src/orders.ts": 950 → 980 lines, allowed 950. Reduce by at least 30.
 ```
 
-Exit codes are `0` for a pass, `1` for a violation, and `2` when the check could not run. Use `--json` or `--format json` for structured output, including the baseline commit and per-file allowances.
+Exit codes are `0` for a pass or a warning, `1` for a violation, and `2` when the check could not run. Use `--json` or `--format json` for structured output, including the baseline commit and per-file allowances.
 
 ## Configure only what you need
 
-Put this optional example in `.ratchet.json` at the repository root or under `ratchet` in `package.json`. The standalone file takes precedence.
+Put this optional example in `.ratchet.json` at the repository root or under `ratchet` in `package.json`. The standalone file overrides matching keys. Arrays replace the corresponding arrays.
 
 ```json
 {
@@ -48,36 +70,108 @@ Globs match repository-relative paths using forward slashes. The last matching o
 
 Blank lines and comments count. A final newline does not add a line. Git-recognized one-to-one renames can keep a previous oversized allowance. The working tree check uses a temporary index to detect edited moves to untracked files without staging them. Git may treat a heavily edited move as a new file. Copies and additional pieces of a split get their own budgets. Only regular files are checked. File length is a guardrail, not an assessment of design quality.
 
-## Use in a project
+### Pick a default and set exceptions
+
+Use `vibe-ratchet config mode safe` for a local exception. Use `vibe-ratchet config --global mode safe` if most of your projects need warnings for legacy growth, then choose `refactor` in individual repositories. To restore inheritance, unset the local preference.
+
+```sh
+vibe-ratchet config --global mode refactor
+vibe-ratchet config mode safe
+vibe-ratchet config mode
+vibe-ratchet config --unset mode
+```
+
+The mode with the highest priority wins, in this order:
+
+1. Your local repository setting (`vibe-ratchet.mode` in Git's local config, shared across linked worktrees).
+2. The project's `.ratchet.json`, then `package.json#ratchet`.
+3. Your personal `~/.config/vibe-ratchet/config.json` (respects `XDG_CONFIG_HOME`).
+4. The built-in `refactor` mode.
+
+Use `vibe-ratchet config` to see effective settings and the mode source. A project that sets only a limit inherits the mode. A mode-only override keeps the limit and file rules. Project file rules replace personal filters so a personal exclusion cannot hide a required project check.
+
+Local checks and agent Stops read working project rules. Pre-commit and `--staged` read project rules from HEAD, including the mode, with the same personal precedence. CI (`--base`) reads only the comparison commit and built-in defaults. Library callers opt into personal settings with `userDefaults: true`.
+
+## Install user integrations
+
+Install the CLI in a persistent location, for example with `npm install -g /path/to/vibe-ratchet-0.3.0-dev.2.tgz`. Run the installed binary directly. Global hooks store absolute paths to the runtime and package. Uninstall the integrations before moving either one.
+
+```sh
+vibe-ratchet init --global
+vibe-ratchet doctor --global
+vibe-ratchet uninstall --global
+```
+
+Global setup detects agent executables on PATH and registers Git's named pre-commit hook when supported. Use `--agents`, `--agent claude,agy` or `--git` to select stages. CI is project-only. Global agent files use the standard locations under the home directory:
+
+- Codex `.codex/hooks.json`
+- Claude Code `.claude/settings.json`
+- Antigravity `.gemini/config/hooks.json`
+- OMP `.omp/agent/extensions/vibe-ratchet-global.ts`
+
+Global handlers defer to a matching managed project integration. Keep project hooks trusted and the local package installed. Agent trust remains a separate step. Outside a Git worktree, global agent handlers skip the check.
+
+Global Git setup uses `hook.vibe-ratchet.event` and `hook.vibe-ratchet.command` alongside existing hooks. Git introduced named hooks in 2.54. Older Git clients require project setup for Git hooks. Agent setup works independently. Automatic selection reports this and skips Git. Explicit `--git` or `--all` fails before installation. Named hooks run before the traditional hook file, so use the project integration when a later hook rewrites the index.
+
+## Install project integrations
+
+Use Node.js 22.20+ and a POSIX shell for the hooks. Install the package at the Git root. Run the interactive picker or select stages explicitly.
 
 ```sh
 npm install --save-dev --save-exact vibe-ratchet
+npx --no-install vibe-ratchet init
 ```
 
-Add `npx --no-install vibe-ratchet --staged` to your existing pre-commit hook. The tool never installs hooks for you.
+For an unpublished checkout, run `npm pack` in this repository and install the resulting archive in the target project with `npm install -D /path/to/vibe-ratchet-0.3.0-dev.2.tgz`.
 
-In GitHub Actions, check out the PR head and fetch its history. Pin the CLI version independently of the proposed changes.
+| Command | Action |
+| --- | --- |
+| `vibe-ratchet init --all` | Detect agent executables on PATH, include Git, and detect CI from origin or existing configuration |
+| `vibe-ratchet init --agent codex,claude,antigravity,omp` | Register any subset of the four agents |
+| `vibe-ratchet init --agent agy --git --ci gitlab` | Combine Antigravity, pre-commit, and GitLab |
+| `vibe-ratchet init --ci github` | Generate a GitHub Actions workflow |
+| `vibe-ratchet doctor` | Check managed files and the local runtime version |
+| `vibe-ratchet uninstall --git` | Remove the managed pre-commit check |
+| `vibe-ratchet uninstall` | Remove all managed integrations, keeping the package and project rules |
 
-```yaml
-on: pull_request
-permissions:
-  contents: read
-jobs:
-  size:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: npx --yes --package=vibe-ratchet@0.1.0 vibe-ratchet --base "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-```
+Use the same selectors with `doctor` to require specific stages. Run `init --git` to upgrade an older managed pre-commit hook for run tracking. Re-run CI setup to update an intact version pin. Setup preserves other hook entries, normalizes JSON formatting and refuses to overwrite modified managed entries. An interactive install can offer to add the matching package with npm. Non-interactive setup requires it up front for local hooks.
+
+### Before an agent finishes
+
+| Agent | Project file | Native signal |
+| --- | --- | --- |
+| Codex | `.codex/hooks.json` | Stop, completed file changes for the turn ID |
+| Claude Code | `.claude/settings.json` | Stop, successful Write, Edit and MultiEdit results since the last prompt |
+| Antigravity (`agy`) | `.agents/hooks.json` | Idle Stop, completed write and edit steps since the last user input |
+| OMP | `.omp/extensions/vibe-ratchet.ts` | session_stop, write and edit results for the current prompt |
+
+Review the project configuration and trust the Codex hook in `/hooks`. Start a new agent session to load integrations. `doctor` checks installation locally. Confirm activation with the actual CLI and its trust settings.
+
+The hook reads native events or the last 16 MiB of a local transcript. It checks the resulting paths against HEAD using the working tree policy. A possible rename can require a wider Git diff to find the source. When the edit evidence explains a violation, the hook asks the same agent for one repair pass. The message gives the budget and suggests simplifying the new logic, preserving behavior and extracting code only at a natural boundary. In `refactor` mode this pass can simplify directly related existing logic when behavior can be verified. Small text and configuration edits stay focused. In `safe` mode legacy growth produces an advisory on stderr and in the local log. It never requests a continuation on its own.
+
+Missing turn evidence, inconsistent snapshots and known pre-existing violations skip automatic repair. File attribution is best effort. A matching line delta cannot detect every concurrent edit. OMP write reports only the destination and submitted content, so a matching full write to an untracked file can also be an overwrite. Use separate worktrees for concurrent edits to the same file. Shell commands, other agents and incomplete histories can escape the turn check.
+
+### Git and CI
+
+Pre-commit checks the final index with `--staged` after an existing shell hook succeeds. Setup supports repository-local hooks and Husky's `.husky/_` layout. For a shared hooks directory or a non-shell hook, integrate `npx --no-install vibe-ratchet --staged` in your existing runner.
+
+GitHub Actions uses the PR head and base SHA. GitLab uses the MR diff base and source head, including merged-result pipelines. Both require the comparison history and fail on a missing base. The generated jobs run a pinned npm version from a temporary directory. **The pinned version must be available in the runner's registry.** For local validation before publication, run the packed CLI with `--base <ref>` in a checkout of the source head.
+
+## Review local checks
+
+Use `vibe-ratchet stats` for the last seven UTC dates, including today. Choose `--days 1` through `--days 30`. Use `vibe-ratchet logs` for individual events, newest first (default 20, `--limit 1` through `--limit 500`). Both commands accept `--cwd .` to select one worktree and `--json` for structured output.
+
+`doctor` shows installation status and the most recent observed Stop or pre-commit event in the last 30 UTC days. Project observations belong to the current worktree. `doctor --global` uses global handlers across worktrees. A manual `--staged` check is a CLI event. An installed hook with no observations may be unused, untrusted, loaded from another configuration directory or running with logging disabled. Start a fresh agent session and check the host's active configuration.
+
+`stats` counts recorded events, including Stops without edits, warnings per file, pre-commit blocks and errors. Median and P95 measure time inside the checker, excluding process startup and agent work. Set `VIBE_RATCHET_VERIFICATION=1` when running fixtures. Statistics exclude marked events and legacy records without version or scope. Both remain visible in `logs`.
+
+Each `repair-requested` counts once. A continuation can match a request from today or yesterday by worktree, handler scope, agent, hashed session and native turn evidence. The request ID links the result to its original budgets.
+
+- `fixed` requires matching edit evidence for every requested path, each within its original budget and no remaining violation in the recheck. This measures line limits only. Review the diff and tests for behavioral quality.
+- `unresolved` means a confirmed excess remains or the recheck found another blocking violation after verifying the original paths.
+- `unknown` includes missing continuations, ambiguous turns, incomplete paths, moves and truncated evidence. A check of a different file cannot confirm a repair.
+
+Local checks append to `~/.local/state/vibe-ratchet/events-YYYY-MM-DD.jsonl`, respecting `XDG_STATE_HOME` and retaining 30 UTC dates on daily rollover. Records include the project name, hashed root, version, duration, scope, stage, mode and source when available, hashed identifiers, outcome, skip reason, changed path count and up to 20 relative file paths with line budgets and repair observations. Keep these logs private. Source, prompts, transcripts and raw session IDs are excluded. Set `VIBE_RATCHET_LOG=0` to disable recording. Hook decisions run independently of log availability. Library calls are side-effect free.
 
 ## Library
 
@@ -90,7 +184,7 @@ const result = lineRatchet(scope, root);
 console.log(result.violations);
 ```
 
-Use `changedFiles(undefined, root, true)` for the index or `changedFiles("origin/main", root)` for a branch. TypeScript declarations are included.
+Use `selectedFiles(["src/a.ts"], root)` for repository-relative paths, `changedFiles(undefined, root, true)` for the index or `changedFiles("origin/main", root)` for a branch. TypeScript declarations are included.
 
 ## Development
 
