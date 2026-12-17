@@ -1,4 +1,4 @@
-import { readEvents } from "./log.js";
+import { readEvents, type LogEntry, type Observation } from "./log.js";
 
 function latency(samples: number[]) {
   const count = samples.length;
@@ -9,12 +9,40 @@ function latency(samples: number[]) {
   return { samples: count, median, p95: samples[Math.ceil(count * 0.95) - 1] };
 }
 
+type FixedFiles = {
+  formatOnlySuspected: number; contentChanged: number; unknown: number;
+  longLines: { comparedFiles: number; affectedFiles: number; added: number };
+};
+
+function countFixedFiles(counts: FixedFiles, request: LogEntry, observations?: Observation[]) {
+  const signals = new Map(observations?.map(item => [item.path, item]));
+  const requested = (request.files ?? []).filter(file => file.requested);
+  for (const file of requested) {
+    const { formatOnlySuspected: signal, addedLongLines } = signals.get(file.path) ?? {};
+    if (addedLongLines !== undefined && Number.isSafeInteger(addedLongLines) && addedLongLines >= 0) {
+      counts.longLines.comparedFiles++;
+      if (addedLongLines > 0) counts.longLines.affectedFiles++;
+      counts.longLines.added += addedLongLines;
+    }
+    if (signal === true) counts.formatOnlySuspected++;
+    else if (signal === false) counts.contentChanged++;
+    else counts.unknown++;
+  }
+  // Older events can have a file count without the corresponding details.
+  if (request.requested > requested.length) counts.unknown += request.requested - requested.length;
+}
+
 export function printStats(cwd?: string, days = 7, json = false) {
   if (!Number.isSafeInteger(days) || days < 1 || days > 30) throw new Error("Use --days 1 to 30");
   const repairs = { requested: 0, fixed: 0, unresolved: 0, unknown: 0 };
-  const totals = { days, checks: 0, repairs, gitBlocked: 0, warnings: 0, errors: 0, legacyEvents: 0, verificationEvents: 0 };
+  const longLines = { comparedFiles: 0, affectedFiles: 0, added: 0 };
+  const fixedFiles = { formatOnlySuspected: 0, contentChanged: 0, unknown: 0, longLines };
+  const totals = { days, checks: 0, repairs, fixedFiles, gitBlocked: 0, warnings: 0, errors: 0, legacyEvents: 0, verificationEvents: 0 };
   const durations: number[] = [];
-  const results = new Map<string, "fixed" | "unresolved" | "unknown">();
+  const results = new Map<string, {
+    outcome: "fixed" | "unresolved" | "unknown";
+    observations?: Observation[];
+  }>();
   for (const event of readEvents(cwd, days)) {
     if (event.verification) {
       totals.verificationEvents++;
@@ -38,10 +66,11 @@ export function printStats(cwd?: string, days = 7, json = false) {
     if (outcome === "repair-requested") {
       repairs.requested++;
       const result = repairId ? results.get(repairId) : undefined;
-      repairs[result ?? "unknown"]++;
+      repairs[result?.outcome ?? "unknown"]++;
+      if (result?.outcome === "fixed") countFixedFiles(fixedFiles, event, result.observations);
       if (repairId) results.delete(repairId);
     } else if (repairId && (outcome === "fixed" || outcome === "unresolved" || outcome === "unknown")) {
-      if (!results.has(repairId)) results.set(repairId, outcome);
+      if (!results.has(repairId)) results.set(repairId, { outcome, observations: event.observations });
     }
   }
   const durationMs = latency(durations);
@@ -54,6 +83,12 @@ export function printStats(cwd?: string, days = 7, json = false) {
     "  Fixed            " + repairs.fixed,
     "  Unresolved       " + repairs.unresolved,
     "  Unknown          " + repairs.unknown,
+    "Files in fixed requests",
+    "  Suspected whitespace-only  " + fixedFiles.formatOnlySuspected,
+    "  Non-whitespace changed     " + fixedFiles.contentChanged,
+    "  Comparison unavailable     " + fixedFiles.unknown,
+    "  New lines over 120 chars   " + longLines.added +
+      " (" + longLines.affectedFiles + " of " + longLines.comparedFiles + " compared files)",
     "Git hook blocks    " + totals.gitBlocked,
     "File warnings      " + totals.warnings,
     "Errors             " + totals.errors,

@@ -177,7 +177,7 @@ test("installed Claude, Antigravity and OMP entries return native repair decisio
     'import { pathToFileURL } from "node:url";',
     "const { default: register } = await import(pathToFileURL(process.argv[1]));",
     'const messages = [{ role: "user" }, { role: "toolResult", toolName: "edit", details: { path: "new.ts", op: "create" } }];',
-    "register({ on(name, fn) { console.log(fn({ messages }, { cwd: process.cwd() })?.continue); } });",
+    "register({ on(name, fn) { if (name === \"session_stop\") console.log(fn({ messages }, { cwd: process.cwd() })?.continue); } });",
   ].join("\n"), omp]);
   assert.equal(JSON.parse(stop(claude)).decision, "block");
   assert.equal(JSON.parse(stop(agy)).decision, "continue");

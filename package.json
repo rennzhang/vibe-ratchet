@@ -1,6 +1,6 @@
 {
   "name": "vibe-ratchet",
-  "version": "0.3.0-dev.2",
+  "version": "0.3.0-dev.6",
   "description": "Keep oversized files from growing. Git-based line limits for people and coding agents.",
   "license": "MIT",
   "type": "module",

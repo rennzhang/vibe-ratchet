@@ -7,6 +7,7 @@ export type Edit = {
   added?: boolean;
   fullWrite?: boolean;
   diff?: string;
+  applyPatch?: (before: string[]) => string[] | undefined;
   delta?: number;
   uncertain?: boolean;
 };

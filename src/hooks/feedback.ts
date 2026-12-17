@@ -12,8 +12,10 @@ export function feedback(violations: RatchetViolation[], mode: Mode): string {
     mode === "refactor"
       ? "For substantive logic changes, you may also simplify directly related existing code when you can verify equivalence. Keep text, constants and configuration changes local."
       : "Revisit only your changes. Leave unrelated and legacy code alone.",
-    "Prefer simplifying new logic or removing duplication. Extract a responsibility only at a natural boundary.",
-    "Avoid cosmetic line compression, unrelated changes and unnecessary abstractions. Keep the limits intact.",
-    "Use existing checks to verify behavior. Avoid leaving scratch files. Report any unresolved issue.",
+    "Simplify logic or remove duplication first. Extract only at a natural boundary. Before moving code, check how callers load and bundle it.",
+    "Do not join lines, delete useful comments or split files mechanically to meet the limit. Keep the limits intact.",
+    "Keep normal spacing between functions and readable line breaks. Avoid dense one-liners and nested ternaries.",
+    "If meeting the limit would hurt readability or behavior, keep the readable version and briefly explain what remains over budget.",
+    "Run relevant existing tests after the last edit, including integration or build checks for moved code. Undo any unsafe extraction. Remove your scratch files.",
   ].join("\n");
 }

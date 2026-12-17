@@ -45,7 +45,7 @@ npm pack
 记下生成的 `.tgz` 文件路径。在目标 Git 仓库根目录中安装这个包，以下命令中的路径请替换为实际路径：
 
 ```sh
-npm install -D /path/to/vibe-ratchet-0.3.0-dev.2.tgz
+npm install -D /path/to/vibe-ratchet-0.3.0-dev.6.tgz
 npx --no-install vibe-ratchet
 ```
 
@@ -135,7 +135,7 @@ vibe-ratchet config mode refactor
 希望本机多个仓库都生效时，把 CLI 安装在稳定的位置。全局 Hook 会保存运行时和包的绝对路径。需要迁移它们时，先运行 `vibe-ratchet uninstall --global` 移除全局接入。
 
 ```sh
-npm install -g /path/to/vibe-ratchet-0.3.0-dev.2.tgz
+npm install -g /path/to/vibe-ratchet-0.3.0-dev.6.tgz
 vibe-ratchet init --global
 vibe-ratchet doctor --global
 ```
@@ -178,13 +178,15 @@ vibe-ratchet doctor --global
 | Codex | `.codex/hooks.json` | Stop 事件中按本轮 ID 过滤已完成的文件变更 |
 | Claude Code | `.claude/settings.json` | Stop 时读取最近一次用户输入后成功的 Write、Edit 和 MultiEdit 结果 |
 | Antigravity（`agy`） | `.agents/hooks.json` | 空闲 Stop 时读取最近一次用户输入后完成的写入、编辑步骤 |
-| OMP | `.omp/extensions/vibe-ratchet.ts` | 在 session_stop 时读取当前请求中的写入、编辑结果 |
+| OMP | `.omp/extensions/vibe-ratchet.ts` | 在 session_stop 时检查本轮直接调用和 eval 嵌套调用的 write、edit 结果 |
 
 安装后检查项目配置，在 Codex 的 `/hooks` 中确认信任，并新开 Agent 会话加载接入。部分宿主使用独立配置目录，需核对实际启动的 CLI 加载了哪份配置。
 
+OMP 通过 `tool_result` 的 `parentToolCallId` 关联嵌套调用和当前会话的 `eval`。写入内容只在本轮内存中保留，结束时与磁盘内容核对。OMP 裁剪编辑快照时，适配器会从 Git 基线按顺序重放带行号的差异，核对旧行、上下文和最终文件。证据不完整或存在无法解释的改动时，跳过自动返工。宿主缺少关联信息、脚本直接操作文件系统等情况由提交前检查和 CI 兜底。
+
 Hook 从原生事件或本地会话记录的最后 16 MiB 提取路径，按工作区规则逐个与 HEAD 对比。识别重命名时，Git 可能扩大差异查询范围来查找原路径。
 
-确认违规来自本轮后，Hook 会告诉 Agent 文件上限和当前行数，建议优先简化新增逻辑、消除重复，在职责边界清晰时再拆分。`refactor` 允许 Agent 在能验证行为一致的前提下，顺手简化直接相关的旧逻辑。小范围文本、常量和配置修改应保持聚焦。`safe` 对历史超限文件的继续增长只在标准错误输出和日志中提醒，单独出现这类增长时不会要求返工。
+确认违规来自本轮后，Hook 会告诉 Agent 文件上限和当前行数，建议优先简化新增逻辑、消除重复，在职责边界清晰时再拆分。提示会要求 Agent 避免为达标而合并多行、删除有用注释或机械拆文件。拆分前核对调用方如何加载和打包代码，最后一次修改后运行相关测试。保留函数间距和易读的换行，避免把判断塞进单行表达式。如果找不到安全的改进，Agent 应保留可读的实现，简短说明超限原因。`refactor` 允许 Agent 在能验证行为一致的前提下，顺手简化直接相关的旧逻辑。小范围文本、常量和配置修改应保持聚焦。`safe` 对历史超限文件的继续增长只在标准错误输出和日志中提醒，单独出现这类增长时不会要求返工。
 
 如果缺少本轮证据、文件快照不一致或违规早已存在，Hook 会跳过自动返工。仅凭行数变化无法识别所有并发编辑。例如，OMP 的写入结果只提供目标路径和提交的内容，写入未跟踪文件也可能覆盖已有内容。多个 Agent 同时修改同一文件时，建议使用独立的 Git 工作树。通过 Shell 写入、其他 Agent 的改动或不完整的会话记录都可能导致漏检，提交前和 CI 检查可进一步覆盖这些情况。
 
@@ -219,13 +221,21 @@ GitHub Actions 使用 PR 的源提交和目标分支基准 SHA。GitLab 使用 M
 | `unresolved` | 确认仍有文件超限，或原文件通过后发现新的阻断项 |
 | `unknown` | 缺少后续复检、轮次不明确、文件覆盖不全、路径移动或证据被截断等 |
 
-`fixed` 只说明行数检查通过。重构是否改善了代码、行为是否一致，还需要结合差异和测试结果判断。
+`fixed` 只说明行数检查通过。`stats --json` 的 `fixedFiles` 按这些请求中的文件分别计数。同一次返工可以同时包含以下几种结果。
+
+- `formatOnlySuspected` 表示去掉所有空白后内容相同，疑似仅调整排版。
+- `contentChanged` 表示非空白内容有变化。是否改善了代码、行为是否一致，还需要结合差异和测试判断。
+- `unknown` 表示缺少可比较的指纹或复检证据，例如升级前的记录。
+
+`logs --json` 在单个文件的复检记录中用 `formatOnlySuspected` 表示比较结果。值为 `true` 表示疑似仅调整排版，`false` 表示非空白内容有变化，无法比较时省略该字段。缩进和字符串中的空格可能影响行为，因此这个信号仅供复盘。Agent 最多返工一次，Git 和 CI 继续按原有行数规则检查。
+
+复检记录中的 `addedLongLines` 统计同一文件在返工中新出现的超长行。去掉行尾空白后，超过 120 个 Unicode 码点算一行。按内容逐次抵扣原有长行，移动旧行不计，改写或多复制一行会计入。`fixedFiles.longLines` 汇总可比较文件数（`comparedFiles`）、出现新长行的文件数（`affectedFiles`）和新增长行总数（`added`）。缺少指纹或任一版本超过 256 条长行时跳过该文件的长行比较。这项统计仅供复盘。
 
 ### 日志和隐私
 
 默认日志路径为 `~/.local/state/vibe-ratchet/events-YYYY-MM-DD.jsonl`，支持 `XDG_STATE_HOME`，按 UTC 日期轮转并保留最近 30 天。记录包含项目名、仓库根路径哈希、版本、耗时、入口、阶段、模式及其来源、标识符哈希、结果、跳过原因、变更路径数，以及最多 20 条发现的相对文件路径、行数上限和复检信息。
 
-日志仅保存在本机，包含项目名和相对路径，请妥善保管。源码、提示词、完整会话内容和原始会话 ID 均不写入日志。设置 `VIBE_RATCHET_LOG=0` 可关闭记录。日志可用性不影响 Hook 是否要求返工。直接调用检查库时不会写入这些日志。
+日志仅保存在本机，包含项目名和相对路径，请妥善保管。首次请求返工时，日志会为列出的返工文件记录去除空白后的 SHA-256 指纹，另存每条超长行的截短指纹，两者都加入本次请求的随机 ID。源码、提示词、完整会话内容和原始会话 ID 均不写入日志。设置 `VIBE_RATCHET_LOG=0` 可关闭记录。日志可用性不影响 Hook 是否要求返工。直接调用检查库时不会写入这些日志。
 
 ## 作为库使用
 

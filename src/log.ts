@@ -3,12 +3,17 @@ import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, read
 import path from "node:path";
 import { homedir } from "node:os";
 import { resolveRepoRoot } from "./git-diff.js";
+import type { Fingerprint } from "./hooks/fingerprint.js";
 import type { Mode, RatchetViolation } from "./index.js";
 
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 type Outcome = "warn" | "pass" | "fail" | "error" | "no-edits" | "uncertain" | "repair-requested" | "fixed" | "unknown" | "unresolved";
-export type Observation = { path: string; before: number; after?: number; allowed: number };
+export type Observation = {
+  path: string; before: number; after?: number; allowed: number;
+  formatOnlySuspected?: boolean;
+  addedLongLines?: number;
+};
 type Check = {
   scope: "global" | "project" | "cli";
   started: number;
@@ -27,13 +32,14 @@ type Check = {
   warnings?: RatchetViolation[];
   violations?: RatchetViolation[];
   requested?: RatchetViolation[];
+  fingerprint?: (file: RatchetViolation) => Fingerprint | undefined;
   error?: "input" | "transcript" | "check";
 };
 
-type Finding = {
+type Finding = Fingerprint & {
   path: string; baseline: number | null; lines: number; allowed: number; warning: boolean; requested: boolean;
 };
-export type LogEntry = Omit<Check, "started" | "warnings" | "violations" | "requested" | "scope" | "outcome"> & {
+export type LogEntry = Omit<Check, "started" | "fingerprint" | "warnings" | "violations" | "requested" | "scope" | "outcome"> & {
   time: string;
   version?: string;
   verification?: boolean;
@@ -73,7 +79,7 @@ export function record(cwd: string, check: Check, resolved = false) {
     const file = path.join(dir, "events-" + day(now) + ".jsonl");
     const stat = lstatSync(file, { throwIfNoEntry: false });
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Invalid log file");
-    const { started, violations = [], warnings = [], requested = [], modeSource, ...fields } = check;
+    const { started, violations = [], warnings = [], requested = [], fingerprint, modeSource, ...fields } = check;
     const requestedSet = new Set(requested);
     const entry = {
       version, durationMs: Math.round(performance.now() - started),
@@ -85,6 +91,7 @@ export function record(cwd: string, check: Check, resolved = false) {
         warning: warnings.includes(v),
         path: v.path, baseline: v.baseline_lines, lines: v.lines, allowed: v.allowed_lines,
         requested: requestedSet.has(v),
+        ...(requestedSet.has(v) ? fingerprint?.(v) : undefined),
       })),
     };
     const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW;
@@ -152,7 +159,12 @@ export function printLogs(cwd?: string, limit = 20, json = false) {
       entry.verification ? "verification" : undefined, entry.reason].filter(Boolean);
     console.log(entry.time, JSON.stringify(entry.project), ...context, "changed=" + (entry.changed ?? "?"), "violations=" + entry.violations, "warnings=" + (entry.warnings ?? 0));
     for (const item of entry.observations ?? []) {
-      console.log("  " + JSON.stringify(item.path), item.before, "→", item.after ?? "?", "(allowed " + item.allowed + ")");
+      let signal = "";
+      if (item.formatOnlySuspected === true) signal = " (suspected whitespace-only)";
+      else if (item.formatOnlySuspected === false) signal = " (non-whitespace changed)";
+      else if (entry.outcome === "fixed") signal = " (comparison unavailable)";
+      if (item.addedLongLines) signal += " (new lines over 120 chars: " + item.addedLongLines + ")";
+      console.log("  " + JSON.stringify(item.path), item.before, "→", item.after ?? "?", "(allowed " + item.allowed + ")" + signal);
     }
     for (const file of entry.files ?? []) {
       console.log("  " + JSON.stringify(file.path), file.baseline ?? "new", "→", file.lines,

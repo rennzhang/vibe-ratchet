@@ -94,7 +94,7 @@ Local checks and agent Stops read working project rules. Pre-commit and `--stage
 
 ## Install user integrations
 
-Install the CLI in a persistent location, for example with `npm install -g /path/to/vibe-ratchet-0.3.0-dev.2.tgz`. Run the installed binary directly. Global hooks store absolute paths to the runtime and package. Uninstall the integrations before moving either one.
+Install the CLI in a persistent location, for example with `npm install -g /path/to/vibe-ratchet-0.3.0-dev.6.tgz`. Run the installed binary directly. Global hooks store absolute paths to the runtime and package. Uninstall the integrations before moving either one.
 
 ```sh
 vibe-ratchet init --global
@@ -122,7 +122,7 @@ npm install --save-dev --save-exact vibe-ratchet
 npx --no-install vibe-ratchet init
 ```
 
-For an unpublished checkout, run `npm pack` in this repository and install the resulting archive in the target project with `npm install -D /path/to/vibe-ratchet-0.3.0-dev.2.tgz`.
+For an unpublished checkout, run `npm pack` in this repository and install the resulting archive in the target project with `npm install -D /path/to/vibe-ratchet-0.3.0-dev.6.tgz`.
 
 | Command | Action |
 | --- | --- |
@@ -143,11 +143,13 @@ Use the same selectors with `doctor` to require specific stages. Run `init --git
 | Codex | `.codex/hooks.json` | Stop, completed file changes for the turn ID |
 | Claude Code | `.claude/settings.json` | Stop, successful Write, Edit and MultiEdit results since the last prompt |
 | Antigravity (`agy`) | `.agents/hooks.json` | Idle Stop, completed write and edit steps since the last user input |
-| OMP | `.omp/extensions/vibe-ratchet.ts` | session_stop, write and edit results for the current prompt |
+| OMP | `.omp/extensions/vibe-ratchet.ts` | session_stop, direct and eval-nested write and edit results for the current prompt |
 
 Review the project configuration and trust the Codex hook in `/hooks`. Start a new agent session to load integrations. `doctor` checks installation locally. Confirm activation with the actual CLI and its trust settings.
 
-The hook reads native events or the last 16 MiB of a local transcript. It checks the resulting paths against HEAD using the working tree policy. A possible rename can require a wider Git diff to find the source. When the edit evidence explains a violation, the hook asks the same agent for one repair pass. The message gives the budget and suggests simplifying the new logic, preserving behavior and extracting code only at a natural boundary. In `refactor` mode this pass can simplify directly related existing logic when behavior can be verified. Small text and configuration edits stay focused. In `safe` mode legacy growth produces an advisory on stderr and in the local log. It never requests a continuation on its own.
+The hook reads native events or the last 16 MiB of a local transcript. It checks the resulting paths against HEAD using the working tree policy. A possible rename can require a wider Git diff to find the source. When the edit evidence explains a violation, the hook asks the same agent for one repair pass. The message gives the budget and suggests simplifying the new logic, preserving behavior and extracting code only at a natural boundary. It discourages joining lines, deleting useful comments or splitting files mechanically to meet the limit. Check how callers load and bundle code before moving it. Run relevant tests after the final edit. Keep normal spacing between functions and readable line breaks, especially for conditions. If no safe improvement is available, the agent should keep the readable version and briefly explain the remaining violation. In `refactor` mode this pass can simplify directly related existing logic when behavior can be verified. Small text and configuration edits stay focused. In `safe` mode legacy growth produces an advisory on stderr and in the local log. It never requests a continuation on its own.
+
+OMP matches nested `tool_result` events to the current session’s `eval` by `parentToolCallId`. It keeps write snapshots in memory for the turn and checks them against disk at Stop. For pruned OMP snapshots, it replays numbered edits from the Git baseline and checks line positions, context and the final file. Unexplained changes skip automatic repair. Pre-commit and CI cover hosts without parent IDs and scripts that use filesystem APIs directly.
 
 Missing turn evidence, inconsistent snapshots and known pre-existing violations skip automatic repair. File attribution is best effort. A matching line delta cannot detect every concurrent edit. OMP write reports only the destination and submitted content, so a matching full write to an untracked file can also be an overwrite. Use separate worktrees for concurrent edits to the same file. Shell commands, other agents and incomplete histories can escape the turn check.
 
@@ -171,7 +173,17 @@ Each `repair-requested` counts once. A continuation can match a request from tod
 - `unresolved` means a confirmed excess remains or the recheck found another blocking violation after verifying the original paths.
 - `unknown` includes missing continuations, ambiguous turns, incomplete paths, moves and truncated evidence. A check of a different file cannot confirm a repair.
 
-Local checks append to `~/.local/state/vibe-ratchet/events-YYYY-MM-DD.jsonl`, respecting `XDG_STATE_HOME` and retaining 30 UTC dates on daily rollover. Records include the project name, hashed root, version, duration, scope, stage, mode and source when available, hashed identifiers, outcome, skip reason, changed path count and up to 20 relative file paths with line budgets and repair observations. Keep these logs private. Source, prompts, transcripts and raw session IDs are excluded. Set `VIBE_RATCHET_LOG=0` to disable recording. Hook decisions run independently of log availability. Library calls are side-effect free.
+`stats --json` counts individual files in fixed requests under `fixedFiles`. Each file in a multi-file repair contributes to one count.
+
+- `formatOnlySuspected` counts files whose contents match after removing all whitespace.
+- `contentChanged` counts files with changes to non-whitespace characters. Review the diff and tests to assess quality.
+- `unknown` counts files without comparison evidence, including older repairs without fingerprints.
+
+In `logs --json`, each recheck observation reports `formatOnlySuspected` as true for a match and false for a difference. Missing evidence leaves the field absent. Whitespace can affect indentation or string values, so this signal is for review only. It adds no repair pass or Git or CI gate.
+
+`addedLongLines` counts new occurrences of lines over 120 Unicode code points after trimming trailing whitespace in the same file during repair. Moving a long line is free. Replacing it or adding a duplicate counts. `fixedFiles.longLines` reports `comparedFiles`, `affectedFiles` and `added` for fixed requests. Missing fingerprints or more than 256 long lines in either version skip the long-line comparison. These counts are advisory.
+
+Local checks append to `~/.local/state/vibe-ratchet/events-YYYY-MM-DD.jsonl`, respecting `XDG_STATE_HOME` and retaining 30 UTC dates on daily rollover. Records include the project name, hashed root, version, duration, scope, stage, mode and source when available, hashed identifiers, outcome, skip reason, changed path count and up to 20 relative file paths with line budgets and repair observations. Each logged file requested for repair can include a SHA-256 fingerprint of its whitespace-stripped content and truncated long-line hashes, all salted with the random repair ID. Keep these logs private. Source, prompts, transcripts and raw session IDs are excluded. Set `VIBE_RATCHET_LOG=0` to disable recording. Hook decisions run independently of log availability. Library calls are side-effect free.
 
 ## Library
 

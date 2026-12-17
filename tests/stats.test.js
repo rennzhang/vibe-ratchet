@@ -62,6 +62,10 @@ test("stats links requests across days, ignores orphans and keeps missing eviden
   assert.equal(stats.legacyEvents, 1);
   assert.equal(stats.verificationEvents, 1);
   assert.deepEqual(stats.repairs, { requested: 5, fixed: 1, unresolved: 1, unknown: 3 });
+  assert.deepEqual(stats.fixedFiles, {
+    formatOnlySuspected: 0, contentChanged: 0, unknown: 1,
+    longLines: { comparedFiles: 0, affectedFiles: 0, added: 0 },
+  });
   assert.equal(stats.gitBlocked, 1);
   assert.equal(stats.warnings, 3);
   assert.equal(stats.errors, 1);
@@ -70,6 +74,23 @@ test("stats links requests across days, ignores orphans and keeps missing eviden
   assert.equal(local.errors, 0);
   assert.equal(local.repairs.fixed, 2);
   assert.match(run(["stats"]), /Unknown\s+3/);
+});
+
+test("file comparisons count only the paired fixed result and leave old observations unknown", t => {
+  const { run, log } = fixture(t);
+  const files = ["a.ts", "b.ts"].map(path => ({ path, requested: true }));
+  const request = { outcome: "repair-requested", repairId: "mixed", requested: 2, files };
+  const result = { outcome: "fixed", repairId: "mixed", observations: [
+    { path: "a.ts", formatOnlySuspected: true }, { path: "b.ts" },
+  ] };
+  log([request, { ...result, observations: [] }, result, { ...result, repairId: "orphan" },
+    { ...request, repairId: "partial" }, { ...result, repairId: "partial", outcome: "unknown" }]);
+  const stats = JSON.parse(run(["stats", "--json"]));
+  assert.deepEqual(stats.fixedFiles, {
+    formatOnlySuspected: 1, contentChanged: 0, unknown: 1,
+    longLines: { comparedFiles: 0, affectedFiles: 0, added: 0 },
+  });
+  assert.match(run(["logs"]), /comparison unavailable/);
 });
 
 test("stats handles empty logs, validates days and reads beyond the logs display limit", t => {

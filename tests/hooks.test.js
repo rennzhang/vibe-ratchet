@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -72,6 +72,8 @@ test("logs correlate Stop and recheck without storing edit contents or raw sessi
   assert.equal(entries[3].session, entries[5].session);
   assert.equal(entries[5].files[0].requested, true);
   assert.equal(entries[5].files[0].allowed, 2);
+  assert.match(entries[5].files[0].nonWhitespaceHash, /^[a-f0-9]{64}$/);
+  assert.equal(entries[4].observations[0].formatOnlySuspected, undefined);
   assert.equal(JSON.parse(run("logs", "--limit", "1", "--json").stdout).length, 1);
   assert.equal(run("logs", "--limit", "0").status, 2);
   assert.match(run("logs").stdout, /codex .*repair-requested/);
@@ -110,6 +112,12 @@ test("the Stop decision only covers attributable growth, with at most one reques
   assert.match(response.reason, /new\.ts.*allowed 2/);
   assert.doesNotMatch(response.reason, /old\.ts|unrelated\.ts/);
   assert.match(response.reason, /natural boundary/);
+  assert.match(response.reason, /Do not join lines, delete useful comments or split files mechanically/);
+  assert.match(response.reason, /keep the readable version and briefly explain/);
+  assert.match(response.reason, /normal spacing between functions/);
+  assert.match(response.reason, /dense one-liners/);
+  assert.match(response.reason, /check how callers load and bundle it/);
+  assert.match(response.reason, /existing tests after the last edit/);
   const second = hook("codex", { ...event, stop_hook_active: true });
   assert.equal(second.stdout, "");
   assert.match(second.stderr, /still over limit/);
@@ -158,11 +166,51 @@ test("OMP checks the latest user request and handles multi-file results and fail
   ];
   assert.deepEqual(extract({ messages }).edits.map(e => e.path), ["new.ts", "old.ts"]);
   let stop;
-  register({ on(name, fn) { assert.equal(name, "session_stop"); stop = fn; } });
+  register({ on(name, fn) { if (name === "session_stop") stop = fn; } });
   const reply = stop({ messages, stop_hook_active: false }, { cwd });
   assert.equal(reply.continue, true);
   assert.doesNotMatch(reply.additionalContext, /unrelated\.ts/);
   assert.equal(stop({ messages, stop_hook_active: true }, { cwd }), undefined);
+});
+
+test("OMP joins nested native writes and edits only to their own session and current eval", t => {
+  const { cwd, write } = fixture(t);
+  const handlers = {};
+  register({ on(name, fn) { handlers[name] = fn; } });
+  const context = id => ({ cwd, sessionManager: { getSessionId: () => id } });
+  const result = {
+    toolName: "write", parentToolCallId: "parent", toolCallId: "child",
+    input: { content: source }, details: { resolvedPath: path.join(cwd, "new.ts") },
+  };
+  const parent = { role: "toolResult", toolName: "eval", toolCallId: "parent" };
+  const stop = (id, messages = [{ role: "user" }, parent]) =>
+    handlers.session_stop({ messages, session_id: id }, context(id))?.additionalContext;
+
+  handlers.tool_result(result, context("a"));
+  handlers.tool_result({ ...result, toolName: "edit", details: {
+    perFileResults: [{ path: "old.ts", oldText: "a\nb\n", newText: source }],
+  } }, context("a"));
+  assert.equal(stop("b"), undefined);
+  const reason = stop("a");
+  assert.match(reason, /new\.ts/);
+  assert.match(reason, /old\.ts/);
+  assert.equal(stop("a"), undefined);
+
+  for (const fields of [{ isError: true }, { parentToolCallId: "other" }, { parentToolCallId: undefined }]) {
+    handlers.tool_result({ ...result, ...fields }, context("a"));
+    assert.equal(stop("a"), undefined);
+  }
+  handlers.tool_result(result, context("a"));
+  assert.equal(stop("a", [parent, { role: "user" }]), undefined);
+  handlers.tool_result(result, context("a"));
+  handlers.before_agent_start({}, context("a"));
+  assert.equal(stop("a"), undefined);
+
+  handlers.tool_result(result, context("a"));
+  write("new.ts", "x\ny\nz\n");
+  assert.equal(stop("a"), undefined);
+  handlers.tool_result({ ...result, input: { content: "x\ny\nz\n" } }, context("a"));
+  assert.equal(stop("a", [{ role: "user" }, { ...parent, isError: true }]), undefined);
 });
 
 test("Antigravity requires a fully idle normal Stop before continuing", t => {
@@ -182,10 +230,9 @@ test("Antigravity requires a fully idle normal Stop before continuing", t => {
   }
 });
 
-test("rechecks only confirm every original path with matching native edit evidence", t => {
-  const { cwd, hook, run, write } = fixture(t);
+function codexStop({ cwd, hook, run, write }) {
   const transcript_path = path.join(cwd, "turn.jsonl");
-  const stop = (turn_id, retry, files) => {
+  return (turn_id, retry, files) => {
     const changes = {};
     for (const [file, content] of Object.entries(files)) {
       changes[file] = { type: "add", content };
@@ -199,6 +246,12 @@ test("rechecks only confirm every original path with matching native edit eviden
     else assert.equal(JSON.parse(result.stdout).decision, "block");
     return JSON.parse(run("logs", "--limit", "1", "--json").stdout)[0];
   };
+}
+
+test("rechecks only confirm every original path with matching native edit evidence", t => {
+  const repo = fixture(t);
+  const { run, write } = repo;
+  const stop = codexStop(repo);
   const a = stop("A", false, { "new.ts": source });
   const b = stop("B", false, { "new.ts": source, "other.ts": source });
   assert.equal(stop("C", true, { "new.ts": "ok" }).outcome, "unknown");
@@ -211,10 +264,139 @@ test("rechecks only confirm every original path with matching native edit eviden
   stop("D", false, { "new.ts": source });
   const fixed = stop("D", true, { "new.ts": "ok" });
   assert.equal(fixed.outcome, "fixed");
-  assert.deepEqual(fixed.observations, [{ path: "new.ts", before: 3, allowed: 2, after: 1 }]);
+  assert.deepEqual(fixed.observations, [{ path: "new.ts", before: 3, allowed: 2, after: 1, formatOnlySuspected: false, addedLongLines: 0 }]);
   stop("E", false, { "new.ts": source });
   write(".ratchet.json", '{"limit":20}');
   assert.equal(stop("E", true, { "new.ts": source }).outcome, "unresolved");
   const { repairs } = JSON.parse(run("stats", "--json").stdout);
   assert.deepEqual(repairs, { requested: 4, fixed: 1, unresolved: 1, unknown: 2 });
+});
+
+test("Stop flags whitespace-only repairs per file without another continuation", t => {
+  const repo = fixture(t);
+  const stop = codexStop(repo);
+  const initial = { "new.ts": source, "other.ts": source };
+  const first = stop("one", false, initial);
+  const fixed = stop("one", true, { "new.ts": "a\tb \r\nc\n", "other.ts": "done\n" });
+  assert.equal(fixed.outcome, "fixed");
+  const signals = Object.fromEntries(fixed.observations.map(item => [item.path, item.formatOnlySuspected]));
+  assert.deepEqual(signals, { "new.ts": true, "other.ts": false });
+  const { fixedFiles } = JSON.parse(repo.run("stats", "--json").stdout);
+  assert.deepEqual(fixedFiles, {
+    formatOnlySuspected: 1, contentChanged: 1, unknown: 0,
+    longLines: { comparedFiles: 2, affectedFiles: 0, added: 0 },
+  });
+  assert.match(repo.run("logs").stdout, /new\.ts.*suspected whitespace-only/);
+  assert.match(repo.run("stats").stdout, /Suspected whitespace-only\s+1/);
+  const next = stop("two", false, initial);
+  assert.notEqual(next.files[0].nonWhitespaceHash, first.files[0].nonWhitespaceHash);
+});
+
+test("diff-only Stop evidence compares the worktree at each check", t => {
+  const { cwd, hook, run, write } = fixture(t);
+  const event = { session_id: "patch", turn_id: "one", transcript_path: path.join(cwd, "patch.jsonl") };
+  const patch = unified_diff => JSON.stringify({ type: "event_msg", payload: {
+    type: "item_completed", turn_id: "one", item: { type: "FileChange", status: "completed",
+      changes: { "old.ts": { type: "update", unified_diff } } },
+  } });
+  const first = patch("@@ -1,2 +1,3 @@\n a\n b\n+c\n");
+  write("patch.jsonl", first);
+  assert.equal(JSON.parse(hook("codex", { ...event, stop_hook_active: false }).stdout).decision, "block");
+  write("old.ts", "a b c\n");
+  write("patch.jsonl", first + "\n" + patch("@@ -1,3 +1 @@\n-a\n-b\n-c\n+a b c\n"));
+  assert.equal(hook("codex", { ...event, stop_hook_active: true }).stdout, "");
+  const [result] = JSON.parse(run("logs", "--json").stdout);
+  assert.equal(result.outcome, "fixed");
+  assert.equal(result.observations[0].formatOnlySuspected, true);
+});
+
+test("a recheck without a valid request fingerprint still passes with an unknown comparison", t => {
+  const repo = fixture(t);
+  const stop = codexStop(repo);
+  for (const hash of [undefined, "truncated"]) {
+    const id = hash ?? "legacy";
+    const request = stop(id, false, { "new.ts": source });
+    const file = path.join(repo.state, "vibe-ratchet", "events-" + request.time.slice(0, 10) + ".jsonl");
+    const events = readFileSync(file, "utf8").trimEnd().split("\n");
+    request.files[0].nonWhitespaceHash = hash;
+    events[events.length - 1] = JSON.stringify(request);
+    writeFileSync(file, events.join("\n") + "\n");
+    const result = stop(id, true, { "new.ts": "abc" });
+    assert.equal(result.outcome, "fixed");
+    assert.equal(result.observations[0].formatOnlySuspected, undefined);
+  }
+  const stats = JSON.parse(repo.run("stats", "--json").stdout);
+  assert.deepEqual(stats.fixedFiles, {
+    formatOnlySuspected: 0, contentChanged: 0, unknown: 2,
+    longLines: { comparedFiles: 0, affectedFiles: 0, added: 0 },
+  });
+});
+
+test("OMP replays pruned numbered edits across gaps, replacements and successive tool calls", t => {
+  const { cwd, write } = fixture(t);
+  const handlers = {};
+  register({ on(name, fn) { handlers[name] = fn; } });
+  const context = { cwd, sessionManager: { getSessionId: () => "pruned" } };
+  const first = {
+    role: "toolResult", toolName: "edit", toolCallId: "first",
+    details: { path: "old.ts", op: "update", snapshotsPruned: true, diff: "-1|a\n+1|x\n+2|y\n 2|b" },
+  };
+  const second = {
+    role: "toolResult", toolName: "edit", toolCallId: "second",
+    details: { perFileResults: [{ path: "old.ts", diff: " 1|x\n\n-3|b\n+3|b|c\n+4|d" }] },
+  };
+  const stop = messages => handlers.session_stop({ session_id: "pruned", messages: [{ role: "user" }, ...messages] }, context);
+  write("old.ts", "x\ny\nb|c\nd\n");
+  assert.match(stop([first, second]).additionalContext, /old\.ts.*4 lines/);
+  handlers.tool_result({ ...first, parentToolCallId: "outer" }, context);
+  handlers.tool_result({ ...second, parentToolCallId: "outer" }, context);
+  assert.match(stop([{ role: "toolResult", toolName: "eval", toolCallId: "outer" }]).additionalContext, /old\.ts/);
+
+  const multi = { ...first, details: { path: "old.ts", diff: "-1|a\n+1|x\n+2|y\n-2|b\n+3|b|c\n+4|d" } };
+  assert.match(stop([multi]).additionalContext, /old\.ts/);
+  write("old.ts", "x\ny\nthird-party\nd\n");
+  assert.equal(stop([multi]), undefined);
+});
+
+test("OMP refuses incomplete, ambiguous or stale numbered evidence even when growth matches", t => {
+  const { cwd, write } = fixture(t);
+  const check = diff => {
+    const messages = [{ role: "user" }, { role: "toolResult", toolName: "edit",
+      details: { path: "old.ts", snapshotsPruned: true, diff } }];
+    return review(extract({ messages }).edits, cwd, false);
+  };
+  for (const diff of [
+    " 1|a\n 2|wrong\n+3|c", "-2|wrong\n+2|b\n+3|c", "+4|c", "+0|c",
+    " 1|a\n 1|a\n+3|c", " 2|b\n+3|c\n... truncated", " 2|b\n+3|wrong", " 2|b\n+3|c\n+3|c",
+    " 3|c\n+3|c", "+99999999999999999999|c", " 1|a\n 2|b", " 2|b\n+3|c\n@@ -1 +1 @@",
+  ]) assert.equal(check(diff), undefined, diff);
+  assert.match(check(" 1|a\n 2|b\n+3|c"), /old\.ts/);
+  write("old.ts", "other\nb\nc\n");
+  assert.equal(check(" 2|b\n+3|c"), undefined);
+});
+
+test("long lines compare occurrences, not just net growth, and never block the retry", t => {
+  const repo = fixture(t);
+  const stop = codexStop(repo);
+  const long = "x".repeat(121);
+  const replaced = "y".repeat(123);
+  const edge = "😀".repeat(120);
+  const request = stop("density", false, {
+    "new.ts": [long, replaced, edge, "ok"].join("\n"),
+    "other.ts": [edge, long, "short"].join("\n"),
+  });
+  assert.equal(request.files.find(file => file.path === "new.ts").longLineHashes.length, 2);
+  assert.ok(!JSON.stringify(request).includes(long));
+  const result = stop("density", true, { "new.ts": long + "\n" + long, "other.ts": long + "  \n" + edge });
+  assert.equal(result.outcome, "fixed");
+  assert.deepEqual(Object.fromEntries(result.observations.map(item => [item.path, item.addedLongLines])),
+    { "new.ts": 1, "other.ts": 0 });
+  const stats = JSON.parse(repo.run("stats", "--json").stdout);
+  assert.deepEqual(stats.fixedFiles.longLines, { comparedFiles: 2, affectedFiles: 1, added: 1 });
+  assert.match(repo.run("logs").stdout, /new lines over 120 chars: 1/);
+  assert.match(repo.run("stats").stdout, /1 of 2 compared files/);
+  stop("large", false, { "new.ts": (long + "\n").repeat(257) });
+  const missing = stop("large", true, { "new.ts": long });
+  assert.equal(missing.outcome, "fixed");
+  assert.equal(missing.observations[0].addedLongLines, undefined);
 });
