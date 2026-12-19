@@ -37,7 +37,12 @@ export function printStats(cwd?: string, days = 7, json = false) {
   const repairs = { requested: 0, fixed: 0, unresolved: 0, unknown: 0 };
   const longLines = { comparedFiles: 0, affectedFiles: 0, added: 0 };
   const fixedFiles = { formatOnlySuspected: 0, contentChanged: 0, unknown: 0, longLines };
-  const totals = { days, checks: 0, repairs, fixedFiles, gitBlocked: 0, warnings: 0, errors: 0, legacyEvents: 0, verificationEvents: 0 };
+  const coverage = {
+    paths: 0, checked: 0, crossRepoPaths: 0, unchangedOrIgnored: 0, excluded: 0, errors: 0,
+    notRegular: 0, outsideGit: 0, inaccessible: 0, gaps: Object.create(null) as Record<string, number>,
+  };
+  const totals = { days, checks: 0, repairs, fixedFiles, coverage, gitBlocked: 0, warnings: 0, errors: 0,
+    legacyEvents: 0, verificationEvents: 0, temporaryEvents: 0, workspaceEvents: 0, unclassifiedEvents: 0 };
   const durations: number[] = [];
   const results = new Map<string, {
     outcome: "fixed" | "unresolved" | "unknown";
@@ -53,6 +58,14 @@ export function printStats(cwd?: string, days = 7, json = false) {
       continue;
     }
     const { stage, outcome, scope, repairId, durationMs } = event;
+    if (event.environment === "temporary") {
+      totals.temporaryEvents++;
+      if (!cwd) continue;
+    } else if (event.environment === "workspace") {
+      totals.workspaceEvents++;
+    } else {
+      totals.unclassifiedEvents++;
+    }
     totals.checks++;
     const warnings = event.warnings ?? 0;
     if (Number.isSafeInteger(warnings) && warnings > 0) totals.warnings += warnings;
@@ -63,6 +76,25 @@ export function printStats(cwd?: string, days = 7, json = false) {
     }
     if (stage !== "stop") continue;
     // Newest first. Count requests in the window, even when no matching retry arrived.
+    if (event.coverage) {
+      const { paths, checked, crossRepo, skipped, gaps } = event.coverage;
+      coverage.paths += paths;
+      coverage.checked += checked;
+      if (crossRepo) coverage.crossRepoPaths += paths;
+      if (skipped) {
+        coverage.notRegular += skipped.notRegular;
+        coverage.outsideGit += skipped.outsideGit;
+        coverage.inaccessible += skipped.inaccessible;
+      } else if (outcome === "error") {
+        coverage.errors += paths;
+      } else {
+        coverage.unchangedOrIgnored += paths - (event.changed ?? 0);
+        coverage.excluded += (event.changed ?? 0) - checked;
+      }
+      for (const [gap, count] of Object.entries(gaps ?? {})) {
+        coverage.gaps[gap] = (coverage.gaps[gap] ?? 0) + count;
+      }
+    }
     if (outcome === "repair-requested") {
       repairs.requested++;
       const result = repairId ? results.get(repairId) : undefined;
@@ -79,6 +111,15 @@ export function printStats(cwd?: string, days = 7, json = false) {
   console.log([
     "Last " + days + (days === 1 ? " UTC day" : " UTC days"),
     "Events             " + totals.checks,
+    "  Workspace        " + totals.workspaceEvents,
+    "  Unclassified     " + totals.unclassifiedEvents,
+    "Temporary events   " + totals.temporaryEvents + (cwd ? " (included)" : " (excluded)"),
+    "Stop paths checked " + coverage.checked + " of " + coverage.paths,
+    "  Across repos     " + coverage.crossRepoPaths,
+    "  Unchanged/ignored " + coverage.unchangedOrIgnored + ", excluded " + coverage.excluded,
+    "  Not regular      " + coverage.notRegular + ", outside Git " + coverage.outsideGit +
+      ", inaccessible " + coverage.inaccessible + ", check errors " + coverage.errors,
+    ...Object.entries(coverage.gaps).map(([reason, count]) => "  " + reason + " " + count),
     "Repair requests    " + repairs.requested,
     "  Fixed            " + repairs.fixed,
     "  Unresolved       " + repairs.unresolved,

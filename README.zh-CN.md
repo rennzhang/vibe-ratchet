@@ -45,7 +45,7 @@ npm pack
 记下生成的 `.tgz` 文件路径。在目标 Git 仓库根目录中安装这个包，以下命令中的路径请替换为实际路径：
 
 ```sh
-npm install -D /path/to/vibe-ratchet-0.3.0-dev.6.tgz
+npm install -D /path/to/vibe-ratchet-0.3.0-dev.7.tgz
 npx --no-install vibe-ratchet
 ```
 
@@ -135,7 +135,7 @@ vibe-ratchet config mode refactor
 希望本机多个仓库都生效时，把 CLI 安装在稳定的位置。全局 Hook 会保存运行时和包的绝对路径。需要迁移它们时，先运行 `vibe-ratchet uninstall --global` 移除全局接入。
 
 ```sh
-npm install -g /path/to/vibe-ratchet-0.3.0-dev.6.tgz
+npm install -g /path/to/vibe-ratchet-0.3.0-dev.7.tgz
 vibe-ratchet init --global
 vibe-ratchet doctor --global
 ```
@@ -184,6 +184,10 @@ vibe-ratchet doctor --global
 
 OMP 通过 `tool_result` 的 `parentToolCallId` 关联嵌套调用和当前会话的 `eval`。写入内容只在本轮内存中保留，结束时与磁盘内容核对。OMP 裁剪编辑快照时，适配器会从 Git 基线按顺序重放带行号的差异，核对旧行、上下文和最终文件。证据不完整或存在无法解释的改动时，跳过自动返工。宿主缺少关联信息、脚本直接操作文件系统等情况由提交前检查和 CI 兜底。
 
+每个文件使用它所属 Git 工作树的 HEAD 和规则。启动目录决定由哪个 Hook 接管，跨仓编辑也会按目标仓库分别检查，再合并为一次返工请求。跨仓文件在提示中使用绝对路径，在目标仓库的日志中使用相对路径。一次返工涉及两种模式时，统一按 `safe` 的较小范围给出建议。
+
+agy 批量编辑会核对替换次数，并从 Git 基线重放。参数被裁剪时，只有同目录的 `transcript_full.jsonl` 能对上步骤、时间、路径、内容前缀和字节数，才会采用完整参数。必要时会用同一文件最近最多 8 次历史编辑还原本轮起点。只有重放结果与磁盘一致，且本轮开始时文件仍在预算内，才要求返工。
+
 Hook 从原生事件或本地会话记录的最后 16 MiB 提取路径，按工作区规则逐个与 HEAD 对比。识别重命名时，Git 可能扩大差异查询范围来查找原路径。
 
 确认违规来自本轮后，Hook 会告诉 Agent 文件上限和当前行数，建议优先简化新增逻辑、消除重复，在职责边界清晰时再拆分。提示会要求 Agent 避免为达标而合并多行、删除有用注释或机械拆文件。拆分前核对调用方如何加载和打包代码，最后一次修改后运行相关测试。保留函数间距和易读的换行，避免把判断塞进单行表达式。如果找不到安全的改进，Agent 应保留可读的实现，简短说明超限原因。`refactor` 允许 Agent 在能验证行为一致的前提下，顺手简化直接相关的旧逻辑。小范围文本、常量和配置修改应保持聚焦。`safe` 对历史超限文件的继续增长只在标准错误输出和日志中提醒，单独出现这类增长时不会要求返工。
@@ -210,6 +214,8 @@ GitHub Actions 使用 PR 的源提交和目标分支基准 SHA。GitLab 使用 M
 `stats` 和 `logs` 都支持 `--cwd .` 限定当前工作树，也支持 `--json` 输出结构化数据。
 
 `doctor` 查看最近 30 个 UTC 日期内的记录。手动运行 `--staged` 会记为 CLI 检查。安装成功却没有触发记录时，可检查最近是否实际使用、是否信任 Hook、宿主是否加载了其他配置目录，以及本地日志是否开启。
+
+一次 Stop 涉及多个工作树时，每个工作树单独记录。`stats --json` 的 `coverage` 统计每次检查去重后的路径数（`paths`）、实际计量文件数（`checked`）、跨仓路径、跳过及归属失败原因，复检单独计数。默认统计与全局 `doctor` 排除系统临时目录下的仓库，指定 `stats --cwd .` 可查看该临时仓库的统计。旧记录缺少目录分类，仍计入总数并单列为 `unclassifiedEvents`，其中可能包含测试。查看确认位于临时目录外的记录数可用 `workspaceEvents`。
 
 `stats` 按事件计数，包括未发现编辑的 Stop、按文件计算的提醒、Git Hook 拦截和错误。耗时中位数和 P95 只覆盖检查器内部执行时间，进程启动和 Agent 返工耗时另计。验收时设置 `VIBE_RATCHET_VERIFICATION=1`，可将验收事件排除在日常统计之外。验收事件和缺少版本及入口信息的旧记录仍可在 `logs` 中查看。
 

@@ -95,7 +95,7 @@ function lastObserved(root: string, global: boolean, names: Target[]) {
   if (!pending.size) return observed;
   try {
     for (const event of readEvents(global ? undefined : root)) {
-      if (event.verification || event.scope !== (global ? "global" : "project")) continue;
+      if (event.verification || (global && event.environment === "temporary") || event.scope !== (global ? "global" : "project")) continue;
       const name = event.stage === "staged" ? "git" : event.stage === "stop" ? event.agent : undefined;
       if (!name || !pending.delete(name)) continue;
       observed.set(name, event.time + " (" + event.outcome + ")");

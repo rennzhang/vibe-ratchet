@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { lineCount, lineRatchet, resolveRepoRoot, selectedFiles, type RatchetViolation } from "../index.js";
+import { lineCount, lineRatchet, selectedFiles, type RatchetViolation } from "../index.js";
 import * as codex from "../adapters/codex.js";
 import * as claude from "../adapters/claude.js";
 import * as antigravity from "../adapters/antigravity.js";
@@ -11,21 +11,7 @@ import { compareFingerprint, fingerprint } from "./fingerprint.js";
 import { feedback } from "./feedback.js";
 import { readEvents, record, sessionKey, type Observation } from "../log.js";
 import type { Edit, HookEvent, Turn } from "./types.js";
-
-function groupEdits(edits: Edit[], cwd: string, root: string) {
-  const groups = new Map<string, Edit[]>();
-  for (const edit of edits) {
-    const file = path.resolve(cwd, edit.path);
-    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
-    const relative = path.relative(root, realpathSync(file));
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) continue;
-    const key = relative.split(path.sep).join("/");
-    const history = groups.get(key) ?? [];
-    history.push(edit);
-    groups.set(key, history);
-  }
-  return groups;
-}
+import { groupEdits, repoLookup, type Histories } from "./repositories.js";
 
 function growth(edit: Edit): number | undefined {
   if (edit.delta !== undefined) return edit.delta;
@@ -64,42 +50,65 @@ function sourceLines(text: string): string[] {
 
 // Only replay when the host omitted snapshots. Require the whole series to explain the working file.
 function verifiedHistory(root: string, baseline: string, file: string, edits: Edit[], current?: string): Edit[] {
-  if (!edits.some(edit => edit.applyPatch)) return edits;
+  if (!edits.some(edit => edit.applyPatch && edit.delta === undefined)) return edits;
   const uncertain = [{ path: file, uncertain: true }];
   if (edits.some(edit => edit.uncertain)) return uncertain;
   const blob = treeFiles(root, baseline, [file]).get(file);
   if (!blob && !edits[0].added && !edits[0].fullWrite) return uncertain;
   const before = blob ? gitRead(root, ["cat-file", "blob", blob]) : "";
-  let lines = sourceLines(before);
-  for (const edit of edits) {
-    if (typeof edit.before === "string" && sourceLines(edit.before).join("\n") !== lines.join("\n")) return uncertain;
-    if (edit.applyPatch) {
-      const next = edit.applyPatch(lines);
-      if (!next) return uncertain;
-      lines = next;
-    } else if (edit.after !== undefined && (edit.before !== undefined || (!blob && edit === edits[0]))) {
-      lines = sourceLines(edit.after);
-    } else {
-      return uncertain;
-    }
-  }
   const after = current ?? readFileSync(path.join(root, file), "utf8");
   const actual = sourceLines(after);
-  if (lines.length !== actual.length || lines.some((line, index) => line !== actual[index])) return uncertain;
-  return [{ path: file, before, after }];
+  function matches(start: string[]) {
+    const lines = replayEdits(start, edits, !blob);
+    return lines && lines.length === actual.length && lines.every((line, index) => line === actual[index]);
+  }
+  const base = sourceLines(before);
+  if (matches(base)) return [{ path: file, before, after }];
+
+  // Prior turns may explain the starting state, but never add paths to this turn.
+  const prior = edits[0].priorPatches?.();
+  if (!prior?.length || !blob) return uncertain;
+  // A long-lived session may span commits. Try only recent suffixes, always
+  // from HEAD, and require an exact match after every edit of this turn.
+  for (let i = prior.length - 1; i >= Math.max(0, prior.length - 8); i--) {
+    const start = replayEdits(base, prior.slice(i), false);
+    if (start && matches(start)) {
+      return [{ path: file, before: start.length ? start.join("\n") + "\n" : "", after }];
+    }
+  }
+  return uncertain;
 }
 
-function attributable(v: RatchetViolation, history: Edit[], root: string): boolean {
-  if (history.some(edit => edit.uncertain)) return false;
+function replayEdits(lines: string[], edits: Edit[], added: boolean): string[] | undefined {
+  for (const edit of edits) {
+    if (edit.uncertain) return;
+    if (typeof edit.before === "string" && sourceLines(edit.before).join("\n") !== lines.join("\n")) return;
+    if (edit.applyPatch) {
+      const next = edit.applyPatch(lines);
+      if (!next) return;
+      lines = next;
+    } else if (edit.after !== undefined && (edit.before !== undefined || (added && edit === edits[0]))) {
+      lines = sourceLines(edit.after);
+    } else {
+      return;
+    }
+  }
+  return lines;
+}
+
+function ownershipGap(v: RatchetViolation, history: Edit[], root: string): string | undefined {
+  if (history.some(edit => edit.uncertain)) return "incomplete-history";
   const first = history[0];
-  if (!matchesHistory(history, v.lines, path.join(root, v.path))) return false;
+  if (!matchesHistory(history, v.lines, path.join(root, v.path))) return "snapshot-mismatch";
   for (let i = 1; i < history.length; i++) {
     const previous = history[i - 1].after;
-    if (previous !== undefined && history[i].before !== undefined && previous !== history[i].before) return false;
+    if (previous !== undefined && history[i].before !== undefined && previous !== history[i].before) {
+      return "discontinuous-history";
+    }
   }
-  if (typeof first.before === "string") return lineCount(first.before) <= v.allowed_lines;
-  if (v.baseline_lines === null) return first.added === true || first.fullWrite === true;
-  return matchesDeltas(v.baseline_lines, history, v.lines);
+  if (typeof first.before === "string") return lineCount(first.before) > v.allowed_lines ? "already-over-budget" : undefined;
+  if (v.baseline_lines === null) return first.added || first.fullWrite ? undefined : "missing-creation";
+  return matchesDeltas(v.baseline_lines, history, v.lines) ? undefined : "unexplained-growth";
 }
 
 function requestFingerprint(root: string, file: RatchetViolation, history: Edit[], repairId: string) {
@@ -134,6 +143,7 @@ function previousRequest(root: string, source: Source) {
   for (const event of readEvents(root, 2)) {
     if (event.stage !== "stop" || event.agent !== source.agent || event.scope !== source.scope ||
         event.session !== source.session || event.turn !== source.turn || event.verification !== verification) continue;
+    if (event.coverage?.skipped && event.outcome === "no-edits") continue;
     if (event.outcome === "repair-requested" && event.repairId) return event;
     return;
   }
@@ -189,31 +199,22 @@ function recheck(root: string, source: Source, groups: Map<string, Edit[]>, viol
   }
 }
 
-export function review(edits: Edit[], cwd: string, retry: boolean, source?: Source): string | undefined {
-  const context = { stage: "stop" as const, retry };
-  if (!edits.length && !retry) {
-    if (source) record(cwd, { ...source, ...context, outcome: "no-edits",
-      reason: "no-native-edits", changed: 0 });
-    return;
-  }
-  const root = resolveRepoRoot(cwd);
-  const groups = groupEdits(edits, cwd, root);
-  if (!groups.size) {
-    if (source) {
-      const result = retry ? recheck(root, source, groups, []) : { outcome: "no-edits" as const, reason: "no-regular-paths" };
-      record(root, { ...source, ...context, ...result, changed: 0 }, true);
-    }
-    return;
-  }
+function reviewRepo(root: string, groups: Histories, retry: boolean, crossRepo: boolean, source?: Source) {
+  const gaps: Record<string, number> = {};
   const scope = selectedFiles([...groups.keys()], root);
-  const { violations, warnings, mode, modeSource } = lineRatchet(scope, root, { userDefaults: true });
+  const { violations, warnings, mode, modeSource, checked } = lineRatchet(scope, root, { userDefaults: true });
   const eligible = retry ? [] : violations.filter(v => {
-    const history = verifiedHistory(root, scope.baseline, v.path, groups.get(v.path)!);
-    groups.set(v.path, history);
-    return attributable(v, history, root);
+    const edits = groups.get(v.path)!;
+    const history = verifiedHistory(root, scope.baseline, v.path, edits);
+    const gap = edits.find(edit => edit.evidenceGap)?.evidenceGap ??
+      (history !== edits && history[0].uncertain ? "replay-mismatch" : ownershipGap(v, history, root));
+    if (gap) gaps[gap] = (gaps[gap] ?? 0) + 1;
+    return !gap;
   });
   if (source) {
-    const check = { ...source, ...context, mode, modeSource, changed: scope.changes.length, violations, warnings };
+    const coverage = { paths: groups.size, checked, crossRepo, gaps };
+    const check = { ...source, stage: "stop" as const, retry, coverage, mode, modeSource,
+      changed: scope.changes.length, violations, warnings };
     if (retry) {
       record(root, { ...check, ...recheck(root, source, groups, violations, scope.baseline) }, true);
     } else if (eligible.length) {
@@ -236,24 +237,52 @@ export function review(edits: Edit[], cwd: string, retry: boolean, source?: Sour
     console.error("Vibe Ratchet: " + JSON.stringify(item.path) + " grew from " + item.baseline_lines +
       " to " + item.lines + " lines. Consider a separate refactor.");
   }
-  if (eligible.length) return feedback(eligible, mode);
+  if (eligible.length) {
+    const files = crossRepo ? eligible.map(v => ({ ...v, path: path.join(root, v.path) })) : eligible;
+    return { files, mode };
+  }
+}
+
+export function review(edits: Edit[], cwd: string, retry: boolean, source?: Source, lookup = repoLookup()) {
+  const launch = lookup(realpathSync(cwd));
+  const { repositories, skipped } = groupEdits(edits, cwd, lookup);
+  const skippedCount = skipped.notRegular + skipped.outsideGit + skipped.inaccessible;
+  const files: RatchetViolation[] = [];
+  let safe = false;
+  for (const [root, groups] of repositories) {
+    try {
+      const result = reviewRepo(root, groups, retry, root !== launch, source);
+      if (result) {
+        files.push(...result.files);
+        if (result.mode === "safe") safe = true;
+      }
+    } catch (error) {
+      if (!source) throw error;
+      record(root, { ...source, stage: "stop", retry, outcome: "error", error: "check",
+        coverage: { paths: groups.size, checked: 0, crossRepo: root !== launch } }, true);
+      console.error("Vibe Ratchet skipped one repository:", (error as Error).message);
+    }
+  }
+  if (source && launch && (!repositories.size || skippedCount)) {
+    const result = retry && !repositories.size ? recheck(launch, source, new Map(), []) : {
+      outcome: "no-edits" as const, reason: edits.length ? "no-regular-paths" : "no-native-edits",
+    };
+    record(launch, { ...source, stage: "stop", retry, ...result, changed: 0,
+      coverage: { paths: skippedCount, checked: 0, skipped } }, true);
+  }
+  if (files.length) return feedback(files, safe ? "safe" : "refactor");
 }
 
 const adapters = { codex, claude, antigravity };
 
 export function checkStop(agent: Agent, cwd: string, session: unknown, retry: boolean, extract: () => Turn, global = false) {
   const started = performance.now();
+  const lookup = repoLookup();
   if (global) {
-    let root: string;
     try {
-      root = resolveRepoRoot(cwd);
-    } catch {
-      // User-level hooks also receive Stops outside Git repositories.
-      return;
-    }
-    try {
+      const root = lookup(realpathSync(cwd));
       const entry = agent === "omp" ? "adapters/omp-extension.js" : "cli.js";
-      if (existsSync(path.join(root, "node_modules/vibe-ratchet/dist", entry)) &&
+      if (root && existsSync(path.join(root, "node_modules/vibe-ratchet/dist", entry)) &&
           agentStage(root, agent).status === "installed") return;
     } catch (error) {
       console.error("Vibe Ratchet could not inspect the project hook:", (error as Error).message);
@@ -265,7 +294,7 @@ export function checkStop(agent: Agent, cwd: string, session: unknown, retry: bo
     const { edits, id } = extract();
     source.turn = sessionKey(id);
     error = "check";
-    return review(edits, cwd, retry, source);
+    return review(edits, cwd, retry, source, lookup);
   } catch (cause) {
     record(cwd, { stage: "stop", ...source, retry, outcome: "error", error });
     console.error("Vibe Ratchet skipped the Stop check:", (cause as Error).message);

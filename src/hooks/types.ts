@@ -8,8 +8,10 @@ export type Edit = {
   fullWrite?: boolean;
   diff?: string;
   applyPatch?: (before: string[]) => string[] | undefined;
+  priorPatches?: () => Edit[];
   delta?: number;
   uncertain?: boolean;
+  evidenceGap?: "truncated" | "batch-unconfirmed";
 };
 
 export type Turn = { edits: Edit[]; id?: string };

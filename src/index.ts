@@ -23,6 +23,7 @@ export type RatchetViolation = {
 };
 export type RatchetResult = {
   ok: boolean;
+  checked: number;
   limit: number;
   mode: Mode;
   modeSource: string;
@@ -45,11 +46,13 @@ export function lineRatchet(scope: ChangeSet, root: string, options: RatchetOpti
   });
   const blobs = worktree ? undefined : treeFiles(root, scope.target === "index" ? ":index" : "HEAD",
     current.map(item => item.change.path));
+  let checked = 0;
   const oversized = current.flatMap(({ change, cap }) => {
     const file = path.join(root, change.path);
     const hash = blobs?.get(change.path);
     if (!hash && (!worktree || !isRegularFile(file))) return [];
     const lines = lineCount(hash ? gitRead(root, ["cat-file", "blob", hash]) : readFileSync(file, "utf8"));
+    checked++;
     if (lines <= cap) return [];
     const original = change.old_path ?? change.path;
     const previousCap = /^[AC?]/.test(change.status) ? undefined : budget(original);
@@ -75,7 +78,7 @@ export function lineRatchet(scope: ChangeSet, root: string, options: RatchetOpti
   const guidance = mode === "safe"
     ? ["Keep new and previously compliant files within their limit. Legacy growth is advisory."]
     : RATCHET_GUIDANCE;
-  return { ok, limit, mode, modeSource, warnings, violations, ...(ok ? {} : { guidance }) };
+  return { ok, checked, limit, mode, modeSource, warnings, violations, ...(ok ? {} : { guidance }) };
 }
 
 export function formatRatchetGuidance(indent = "  "): string[] {

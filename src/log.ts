@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { resolveRepoRoot } from "./git-diff.js";
 import type { Fingerprint } from "./hooks/fingerprint.js";
 import type { Mode, RatchetViolation } from "./index.js";
@@ -27,6 +27,13 @@ type Check = {
   session?: string;
   retry?: boolean;
   changed?: number;
+  coverage?: {
+    paths: number;
+    checked: number;
+    crossRepo?: boolean;
+    skipped?: { notRegular: number; outsideGit: number; inaccessible: number };
+    gaps?: Record<string, number>;
+  };
   mode?: Mode;
   modeSource?: string;
   warnings?: RatchetViolation[];
@@ -43,6 +50,7 @@ export type LogEntry = Omit<Check, "started" | "fingerprint" | "warnings" | "vio
   time: string;
   version?: string;
   verification?: boolean;
+  environment?: "temporary" | "workspace";
   scope?: Check["scope"];
   outcome: Outcome | "recheck-passed";
   project: string;
@@ -69,6 +77,19 @@ function directory() {
 const daily = /^events-\d{4}-\d{2}-\d{2}\.jsonl$/;
 const day = (date: Date) => date.toISOString().slice(0, 10);
 
+// Classify by location at write time. The directory may be gone by the time stats run.
+function temporaryRoot(root: string) {
+  const dirs = process.platform === "win32" ? [tmpdir()] : [tmpdir(), "/tmp", "/var/tmp"];
+  return dirs.some(dir => {
+    try {
+      const base = realpathSync(dir);
+      return root === base || root.startsWith(base + path.sep);
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function record(cwd: string, check: Check, resolved = false) {
   if (process.env.VIBE_RATCHET_LOG === "0") return;
   try {
@@ -84,6 +105,7 @@ export function record(cwd: string, check: Check, resolved = false) {
     const entry = {
       version, durationMs: Math.round(performance.now() - started),
       verification: process.env.VIBE_RATCHET_VERIFICATION === "1",
+      environment: temporaryRoot(root) ? "temporary" : "workspace",
       time: now.toISOString(), project: path.basename(root), projectId: sessionKey(root), ...fields,
       modeSource: modeSource && path.isAbsolute(modeSource) ? "global" : modeSource,
       violations: violations.length, warnings: warnings.length, requested: requested.length,
@@ -156,8 +178,14 @@ export function printLogs(cwd?: string, limit = 20, json = false) {
   for (const entry of entries) {
     const context = [entry.agent, entry.session, entry.stage, entry.outcome, entry.mode, entry.error, entry.scope,
       entry.version, entry.durationMs === undefined ? undefined : entry.durationMs + "ms",
-      entry.verification ? "verification" : undefined, entry.reason].filter(Boolean);
+      entry.verification ? "verification" : undefined, entry.environment, entry.reason].filter(Boolean);
     console.log(entry.time, JSON.stringify(entry.project), ...context, "changed=" + (entry.changed ?? "?"), "violations=" + entry.violations, "warnings=" + (entry.warnings ?? 0));
+    if (entry.coverage) {
+      const { paths, checked, crossRepo, skipped, gaps } = entry.coverage;
+      const reasons = Object.entries({ ...skipped, ...gaps }).filter(([, count]) => count);
+      console.log("  Checked " + checked + "/" + paths + " paths" + (crossRepo ? " across repositories" : ""),
+        ...reasons.map(([reason, count]) => reason + "=" + count));
+    }
     for (const item of entry.observations ?? []) {
       let signal = "";
       if (item.formatOnlySuspected === true) signal = " (suspected whitespace-only)";

@@ -40,7 +40,7 @@ function fixture(t) {
     symlinkSync(project, path.join(root, "node_modules/vibe-ratchet"), "junction");
     local("init", ...args);
   }
-  return { home, root, run, read, write, global, local, git, installLocal };
+  return { home, root, run, read, write, global, local, git, installLocal, env };
 }
 
 test("global setup outside Git preserves other handlers, detects drift and removes selectively", t => {
@@ -283,4 +283,64 @@ test("Stop decisions and logs distinguish advisory growth from a single scoped r
   assert.equal(entries[3].modeSource, "global");
   assert.equal(entries[3].warnings, 1);
   assert.equal(entries[3].requested, 0);
+});
+
+test("one Stop routes edits to their own repositories and pairs independent rechecks", t => {
+  const { home, root, write, run, local, global, installLocal, read, env } = fixture(t);
+  global("init", "--agent", "codex");
+  const command = read(".codex/hooks.json").hooks.Stop[0].hooks[0].command;
+  write("repo/.ratchet.json", '{"limit":2}');
+  for (const dir of ["other", "repo/nested", "broken"]) {
+    write(dir + "/.ratchet.json", dir === "broken" ? "{" : '{"limit":3,"mode":"safe"}');
+    run("git", ["init", "-q"], 0, path.join(home, dir));
+  }
+  const transcript_path = path.join(home, "events.jsonl");
+  function stop(retry, cwd = root, cmd = command) {
+    const changes = {};
+    const content = retry ? "ok\n" : "a\nb\nc\nd\n";
+    for (const dir of ["broken", "repo", "other", "repo/nested"]) {
+      changes[write(dir + "/same.ts", content)] = { type: "add", content };
+    }
+    changes[write("outside.ts", content)] = { type: "add", content };
+    changes[write("other/note.txt", content)] = { type: "add", content };
+    changes["missing.ts"] = { type: "add", content };
+    const item = { type: "FileChange", status: "completed", changes };
+    write("events.jsonl", JSON.stringify({ type: "event_msg",
+      payload: { type: "item_completed", turn_id: "turn", item } }));
+    const event = { cwd, transcript_path, session_id: "session", turn_id: "turn", stop_hook_active: retry };
+    const child = spawnSync("sh", ["-c", cmd], { cwd, env, input: JSON.stringify(event), encoding: "utf8" });
+    assert.equal(child.status, 0, child.stderr);
+    return child.stdout;
+  }
+  const first = JSON.parse(stop(false));
+  assert.equal(first.decision, "block");
+  assert.equal(first.reason.match(/Vibe Ratchet found/g).length, 1);
+  assert.match(first.reason, /"same.ts": new → 4 lines \(allowed 2\)/);
+  assert.match(first.reason, /other[\\/]+same.ts": new → 4 lines \(allowed 3\)/);
+  assert.match(first.reason, /nested[\\/]+same.ts/);
+  assert.doesNotMatch(first.reason, /outside.ts|missing.ts|broken|note.txt/);
+  assert.match(first.reason, /Revisit only/);
+  assert.equal(stop(true), "");
+  const events = JSON.parse(local("logs", "--json"));
+  assert.equal(events.filter(e => e.outcome === "error").length, 2);
+  const fixed = events.filter(e => e.outcome === "fixed");
+  assert.equal(fixed.length, 3);
+  for (const event of fixed) {
+    const request = events.find(r => r.repairId === event.repairId && r.outcome === "repair-requested");
+    assert.equal(request.projectId, event.projectId);
+    assert.equal(request.files[0].path, "same.ts");
+    assert.equal(event.coverage.checked, 1);
+  }
+  const report = JSON.parse(local("stats", "--json"));
+  assert.equal(report.temporaryEvents, events.length);
+  assert.equal(report.checks, 0);
+  const here = JSON.parse(local("stats", "--json", "--cwd", "."));
+  assert.equal(here.coverage.outsideGit, 2);
+  assert.equal(here.coverage.notRegular, 2);
+  assert.equal(here.repairs.fixed, 1);
+  assert.equal(JSON.parse(stop(false, home)).decision, "block");
+  installLocal("--agent", "codex");
+  assert.equal(stop(false), "");
+  const projectCommand = read("repo/.codex/hooks.json").hooks.Stop[0].hooks[0].command;
+  assert.match(JSON.parse(stop(false, root, projectCommand)).reason, /other[\\/]+same.ts/);
 });

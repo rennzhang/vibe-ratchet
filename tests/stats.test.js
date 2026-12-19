@@ -139,3 +139,26 @@ test("marked CLI activity stays visible in logs and is excluded from statistics"
   assert.equal(report.checks, 0);
   assert.equal(report.verificationEvents, 1);
 });
+
+test("temporary checkouts stay inspectable without inflating everyday activity", t => {
+  const { log, run } = fixture(t);
+  log([
+    { environment: "temporary", stage: "staged", scope: "global", outcome: "fail" },
+    { environment: "workspace", project: "checkout", changed: 2,
+      coverage: { paths: 3, checked: 1, crossRepo: true } },
+    { environment: "workspace", verification: true },
+    { project: "checkout" },
+  ]);
+  const stats = JSON.parse(run(["stats", "--json"]));
+  assert.equal(stats.checks, 2);
+  assert.equal(stats.workspaceEvents, 1);
+  assert.equal(stats.unclassifiedEvents, 1);
+  assert.equal(stats.temporaryEvents, 1);
+  assert.equal(stats.gitBlocked, 0);
+  assert.equal(stats.coverage.checked, 1);
+  assert.equal(stats.coverage.unchangedOrIgnored, 1);
+  assert.equal(stats.coverage.excluded, 1);
+  assert.equal(stats.coverage.crossRepoPaths, 3);
+  assert.equal(JSON.parse(run(["stats", "--cwd", ".", "--json"])).gitBlocked, 1);
+  assert.equal(JSON.parse(run(["logs", "--json"])).length, 4);
+});

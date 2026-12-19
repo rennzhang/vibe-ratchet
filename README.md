@@ -94,7 +94,7 @@ Local checks and agent Stops read working project rules. Pre-commit and `--stage
 
 ## Install user integrations
 
-Install the CLI in a persistent location, for example with `npm install -g /path/to/vibe-ratchet-0.3.0-dev.6.tgz`. Run the installed binary directly. Global hooks store absolute paths to the runtime and package. Uninstall the integrations before moving either one.
+Install the CLI in a persistent location, for example with `npm install -g /path/to/vibe-ratchet-0.3.0-dev.7.tgz`. Run the installed binary directly. Global hooks store absolute paths to the runtime and package. Uninstall the integrations before moving either one.
 
 ```sh
 vibe-ratchet init --global
@@ -122,7 +122,7 @@ npm install --save-dev --save-exact vibe-ratchet
 npx --no-install vibe-ratchet init
 ```
 
-For an unpublished checkout, run `npm pack` in this repository and install the resulting archive in the target project with `npm install -D /path/to/vibe-ratchet-0.3.0-dev.6.tgz`.
+For an unpublished checkout, run `npm pack` in this repository and install the resulting archive in the target project with `npm install -D /path/to/vibe-ratchet-0.3.0-dev.7.tgz`.
 
 | Command | Action |
 | --- | --- |
@@ -147,6 +147,10 @@ Use the same selectors with `doctor` to require specific stages. Run `init --git
 
 Review the project configuration and trust the Codex hook in `/hooks`. Start a new agent session to load integrations. `doctor` checks installation locally. Confirm activation with the actual CLI and its trust settings.
 
+Each edited file uses its own Git worktree, HEAD and policy, even when the agent starts elsewhere. The launch directory determines which hook handles the Stop. One response can request repairs across repositories. Cross-repository paths are absolute in that response and relative in the target repository’s log. If a repair spans both modes, the shared guidance takes the narrower scope of `safe`.
+
+For agy batches the hook checks the replacement counts and replays the edits against Git. It can recover clipped arguments from the adjacent `transcript_full.jsonl` when the call, path, timestamp, prefix and byte count match. Up to eight recent edits to the same file can establish its starting state. The final content must match and a file already over budget at the start of this turn does not trigger a repair.
+
 The hook reads native events or the last 16 MiB of a local transcript. It checks the resulting paths against HEAD using the working tree policy. A possible rename can require a wider Git diff to find the source. When the edit evidence explains a violation, the hook asks the same agent for one repair pass. The message gives the budget and suggests simplifying the new logic, preserving behavior and extracting code only at a natural boundary. It discourages joining lines, deleting useful comments or splitting files mechanically to meet the limit. Check how callers load and bundle code before moving it. Run relevant tests after the final edit. Keep normal spacing between functions and readable line breaks, especially for conditions. If no safe improvement is available, the agent should keep the readable version and briefly explain the remaining violation. In `refactor` mode this pass can simplify directly related existing logic when behavior can be verified. Small text and configuration edits stay focused. In `safe` mode legacy growth produces an advisory on stderr and in the local log. It never requests a continuation on its own.
 
 OMP matches nested `tool_result` events to the current session’s `eval` by `parentToolCallId`. It keeps write snapshots in memory for the turn and checks them against disk at Stop. For pruned OMP snapshots, it replays numbered edits from the Git baseline and checks line positions, context and the final file. Unexplained changes skip automatic repair. Pre-commit and CI cover hosts without parent IDs and scripts that use filesystem APIs directly.
@@ -164,6 +168,8 @@ GitHub Actions uses the PR head and base SHA. GitLab uses the MR diff base and s
 Use `vibe-ratchet stats` for the last seven UTC dates, including today. Choose `--days 1` through `--days 30`. Use `vibe-ratchet logs` for individual events, newest first (default 20, `--limit 1` through `--limit 500`). Both commands accept `--cwd .` to select one worktree and `--json` for structured output.
 
 `doctor` shows installation status and the most recent observed Stop or pre-commit event in the last 30 UTC days. Project observations belong to the current worktree. `doctor --global` uses global handlers across worktrees. A manual `--staged` check is a CLI event. An installed hook with no observations may be unused, untrusted, loaded from another configuration directory or running with logging disabled. Start a fresh agent session and check the host's active configuration.
+
+Each worktree gets a separate event. `stats --json` reports `coverage.paths` (distinct paths per check), `checked` (files measured), cross-repository paths, skip counts and attribution gaps. Rechecks count again. The default summary and global doctor exclude checkouts under system temporary directories. Use `stats --cwd .` to inspect one such checkout. Logs keep all events. Earlier events without location data count as unclassified and may include test runs. Use `workspaceEvents` to count events known to be outside temporary directories.
 
 `stats` counts recorded events, including Stops without edits, warnings per file, pre-commit blocks and errors. Median and P95 measure time inside the checker, excluding process startup and agent work. Set `VIBE_RATCHET_VERIFICATION=1` when running fixtures. Statistics exclude marked events and legacy records without version or scope. Both remain visible in `logs`.
 

@@ -137,3 +137,32 @@ test("Antigravity handles raw and JSON arguments, omitting ambiguous or truncate
   ]);
   assert.deepEqual(agy({ transcriptPath: file }).map(edit => edit.delta), [1, 1, undefined, undefined]);
 });
+
+test("agy recovers clipped batch arguments only from the same native call", t => {
+  const Edits = [{ Target: "old", Replacement: "新\n值" }];
+  const json = JSON.stringify(Edits);
+  const prefix = json.slice(0, 18);
+  const clipped = prefix + "\n<truncated " + Buffer.byteLength(json.slice(18)) + " bytes>";
+  const planner = args => step(1, "PLANNER_RESPONSE", {
+    created_at: "time", tool_calls: [{ name: "edit_file", args }],
+  });
+  const dir = path.dirname(transcript(t, []));
+  const event = { transcriptPath: path.join(dir, "transcript.jsonl") };
+  const compact = planner({ Path: '"file.ts"', Edits: clipped });
+  const receipt = step(2, "GENERIC", { content: "Applied 1 edit (1 replacement) in file.ts" });
+  writeFileSync(event.transcriptPath, [step(0, "USER_INPUT"), compact, receipt].map(row => JSON.stringify(row)).join("\n"));
+  const full = path.join(dir, "transcript_full.jsonl");
+  assert.equal(agy(event)[0].evidenceGap, "truncated");
+  const row = planner({ Path: "file.ts", Edits });
+  for (const mismatch of [
+    { ...row, created_at: "other" }, planner({ Path: "other.ts", Edits }),
+    planner({ Path: "file.ts", Edits: [{ Target: "two", Replacement: "different" }] }),
+  ]) {
+    writeFileSync(full, JSON.stringify(mismatch));
+    assert.equal(agy(event)[0].evidenceGap, "truncated");
+  }
+  writeFileSync(full, JSON.stringify(row));
+  const [edit] = agy(event);
+  assert.deepEqual(edit.applyPatch(["old"]), ["新", "值"]);
+  assert.equal(edit.applyPatch(["old", "old"]), undefined);
+});

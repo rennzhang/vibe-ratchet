@@ -268,7 +268,7 @@ test("rechecks only confirm every original path with matching native edit eviden
   stop("E", false, { "new.ts": source });
   write(".ratchet.json", '{"limit":20}');
   assert.equal(stop("E", true, { "new.ts": source }).outcome, "unresolved");
-  const { repairs } = JSON.parse(run("stats", "--json").stdout);
+  const { repairs } = JSON.parse(run("stats", "--cwd", ".", "--json").stdout);
   assert.deepEqual(repairs, { requested: 4, fixed: 1, unresolved: 1, unknown: 2 });
 });
 
@@ -281,13 +281,13 @@ test("Stop flags whitespace-only repairs per file without another continuation",
   assert.equal(fixed.outcome, "fixed");
   const signals = Object.fromEntries(fixed.observations.map(item => [item.path, item.formatOnlySuspected]));
   assert.deepEqual(signals, { "new.ts": true, "other.ts": false });
-  const { fixedFiles } = JSON.parse(repo.run("stats", "--json").stdout);
+  const { fixedFiles } = JSON.parse(repo.run("stats", "--cwd", ".", "--json").stdout);
   assert.deepEqual(fixedFiles, {
     formatOnlySuspected: 1, contentChanged: 1, unknown: 0,
     longLines: { comparedFiles: 2, affectedFiles: 0, added: 0 },
   });
   assert.match(repo.run("logs").stdout, /new\.ts.*suspected whitespace-only/);
-  assert.match(repo.run("stats").stdout, /Suspected whitespace-only\s+1/);
+  assert.match(repo.run("stats", "--cwd", ".").stdout, /Suspected whitespace-only\s+1/);
   const next = stop("two", false, initial);
   assert.notEqual(next.files[0].nonWhitespaceHash, first.files[0].nonWhitespaceHash);
 });
@@ -325,7 +325,7 @@ test("a recheck without a valid request fingerprint still passes with an unknown
     assert.equal(result.outcome, "fixed");
     assert.equal(result.observations[0].formatOnlySuspected, undefined);
   }
-  const stats = JSON.parse(repo.run("stats", "--json").stdout);
+  const stats = JSON.parse(repo.run("stats", "--cwd", ".", "--json").stdout);
   assert.deepEqual(stats.fixedFiles, {
     formatOnlySuspected: 0, contentChanged: 0, unknown: 2,
     longLines: { comparedFiles: 0, affectedFiles: 0, added: 0 },
@@ -391,12 +391,67 @@ test("long lines compare occurrences, not just net growth, and never block the r
   assert.equal(result.outcome, "fixed");
   assert.deepEqual(Object.fromEntries(result.observations.map(item => [item.path, item.addedLongLines])),
     { "new.ts": 1, "other.ts": 0 });
-  const stats = JSON.parse(repo.run("stats", "--json").stdout);
+  const stats = JSON.parse(repo.run("stats", "--cwd", ".", "--json").stdout);
   assert.deepEqual(stats.fixedFiles.longLines, { comparedFiles: 2, affectedFiles: 1, added: 1 });
   assert.match(repo.run("logs").stdout, /new lines over 120 chars: 1/);
-  assert.match(repo.run("stats").stdout, /1 of 2 compared files/);
+  assert.match(repo.run("stats", "--cwd", ".").stdout, /1 of 2 compared files/);
   stop("large", false, { "new.ts": (long + "\n").repeat(257) });
   const missing = stop("large", true, { "new.ts": long });
   assert.equal(missing.outcome, "fixed");
   assert.equal(missing.observations[0].addedLongLines, undefined);
+});
+
+test("agy replays raw and encoded batches and protects unrelated edits of the same size", t => {
+  const { cwd, write, hook, run } = fixture(t);
+  const pathName = path.join(cwd, "old.ts");
+  const edits = [{ Target: "a", Replacement: "first\nsecond" }, { Target: "b", Replacement: "last" }];
+  const event = { hookEventName: "Stop", fullyIdle: true, terminationReason: "NO_TOOL_CALL",
+    transcriptPath: path.join(cwd, "agy.jsonl"), executionNum: 0 };
+  const receipt = "Applied 2 edits (2 replacements) in " + pathName;
+  function check(args, content = receipt) {
+    const steps = [
+      { type: "USER_INPUT", step_index: 0 },
+      { type: "PLANNER_RESPONSE", step_index: 1, status: "DONE", tool_calls: [{ name: "edit_file", args }] },
+      { type: "GENERIC", step_index: 2, status: "DONE", content },
+    ];
+    write("agy.jsonl", steps.map(step => JSON.stringify(step)).join("\n"));
+    return hook("antigravity", event).stdout;
+  }
+  const raw = { Path: pathName, Edits: edits };
+  const compact = { Path: JSON.stringify(pathName), Edits: JSON.stringify(edits) };
+  write("old.ts", "first\nsecond\nlast\n");
+  assert.equal(JSON.parse(check(raw)).decision, "continue");
+  assert.equal(JSON.parse(check(compact)).decision, "continue");
+  assert.equal(check({ ...compact, Edits: compact.Edits.slice(0, -1) }), "");
+  assert.equal(check(raw, "Applied 2 edits (3 replacements) in file"), "");
+  write("old.ts", "first\nsecond\nanother\n");
+  assert.equal(check(raw), "");
+  const { coverage } = JSON.parse(run("stats", "--cwd", ".", "--json").stdout);
+  assert.equal(coverage.checked, 5);
+  assert.deepEqual(coverage.gaps, { truncated: 1, "batch-unconfirmed": 1, "replay-mismatch": 1 });
+});
+
+test("agy can prove a later crossing without taking ownership of earlier overgrowth", t => {
+  const { cwd, write, hook, run } = fixture(t);
+  const event = { hookEventName: "Stop", fullyIdle: true, terminationReason: "NO_TOOL_CALL",
+    transcriptPath: path.join(cwd, "agy.jsonl"), executionNum: 0 };
+  const rows = [];
+  function turn(Target, Replacement) {
+    const step = rows.length;
+    rows.push({ type: "USER_INPUT", step_index: step },
+      { type: "PLANNER_RESPONSE", step_index: step + 1, status: "DONE",
+        tool_calls: [{ name: "edit_file", args: { Path: "old.ts", Edits: [{ Target, Replacement }] } }] },
+      { type: "GENERIC", step_index: step + 2, status: "DONE", content: "Applied 1 edit (1 replacement) in old.ts" });
+    write("agy.jsonl", rows.map(row => JSON.stringify(row)).join("\n"));
+  }
+  turn("prior revision", "already committed");
+  turn("a", "one");
+  turn("b", "two\nthree");
+  write("old.ts", "one\ntwo\nthree\n");
+  assert.equal(JSON.parse(hook("antigravity", event).stdout).decision, "continue");
+  turn("three", "three\nfour");
+  write("old.ts", "one\ntwo\nthree\nfour\n");
+  assert.equal(hook("antigravity", event).stdout, "");
+  const [entry] = JSON.parse(run("logs", "--limit", "1", "--json").stdout);
+  assert.deepEqual(entry.coverage.gaps, { "already-over-budget": 1 });
 });
