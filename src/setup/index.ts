@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { createInterface } from "node:readline/promises";
+import { ask } from "../prompt.js";
 import { parseArgs } from "node:util";
 import { gitRead } from "../git-diff.js";
 import { readEvents } from "../log.js";
@@ -24,15 +24,6 @@ function detect(root: string, global: boolean): Target[] {
   if (existsSync(path.join(root, ".github/workflows")) || /github\.com[:/]/i.test(origin)) result.push("github");
   if (existsSync(path.join(root, ".gitlab-ci.yml")) || /gitlab[.:/]/i.test(origin)) result.push("gitlab");
   return result;
-}
-
-async function ask(question: string) {
-  const reader = createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    return (await reader.question(question)).trim();
-  } finally {
-    reader.close();
-  }
 }
 
 async function select(action: Action, root: string, args: string[], global: boolean): Promise<Target[]> {

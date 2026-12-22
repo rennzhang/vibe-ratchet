@@ -41,7 +41,7 @@ export function printStats(cwd?: string, days = 7, json = false) {
     paths: 0, checked: 0, crossRepoPaths: 0, unchangedOrIgnored: 0, excluded: 0, errors: 0,
     notRegular: 0, outsideGit: 0, inaccessible: 0, gaps: Object.create(null) as Record<string, number>,
   };
-  const totals = { days, checks: 0, repairs, fixedFiles, coverage, gitBlocked: 0, warnings: 0, errors: 0,
+  const totals = { days, checks: 0, repairs, fixedFiles, coverage, gitBlocked: 0, approvedFiles: 0, exemptedFiles: 0, warnings: 0, errors: 0,
     legacyEvents: 0, verificationEvents: 0, temporaryEvents: 0, workspaceEvents: 0, unclassifiedEvents: 0 };
   const durations: number[] = [];
   const results = new Map<string, {
@@ -66,6 +66,11 @@ export function printStats(cwd?: string, days = 7, json = false) {
     } else {
       totals.unclassifiedEvents++;
     }
+    if (stage === "approval") {
+      totals.approvedFiles += event.exceptions ?? 0;
+      continue;
+    }
+    if (stage === "staged") totals.exemptedFiles += event.exceptions ?? 0;
     totals.checks++;
     const warnings = event.warnings ?? 0;
     if (Number.isSafeInteger(warnings) && warnings > 0) totals.warnings += warnings;
@@ -131,6 +136,7 @@ export function printStats(cwd?: string, days = 7, json = false) {
     "  New lines over 120 chars   " + longLines.added +
       " (" + longLines.affectedFiles + " of " + longLines.comparedFiles + " compared files)",
     "Git hook blocks    " + totals.gitBlocked,
+    "One-time exceptions (files)  " + totals.approvedFiles + " approved, " + totals.exemptedFiles + " applied",
     "File warnings      " + totals.warnings,
     "Errors             " + totals.errors,
     "Median             " + ms(durationMs.median),

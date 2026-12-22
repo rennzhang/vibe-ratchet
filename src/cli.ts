@@ -4,7 +4,9 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { printLogs, record } from "./log.js";
-import { changedFiles, formatRatchetHuman, lineRatchet, resolveRepoRoot, selectedFiles } from "./index.js";
+import {
+  changedFiles, formatRatchetHuman, lineRatchet, resolveRepoRoot, selectedFiles, type RatchetViolation,
+} from "./index.js";
 
 const usage = `Usage: vibe-ratchet [--files <path>... | --staged | --base <ref>] [--cwd <dir>] [--json]
   (default)       Compare the working tree, including untracked files, with HEAD
@@ -17,7 +19,8 @@ const usage = `Usage: vibe-ratchet [--files <path>... | --staged | --base <ref>]
   -h, --help      Show this help
 
   refactor (default) blocks growth of oversized files. safe warns on that growth.
-  Both modes block new oversized files and first crossings.
+  Both modes block new oversized source files and first crossings. Recognized generated output only warns.
+  vibe-ratchet allow-once [--cwd <dir>] -- <path>...   Confirm exact blocked staged paths for the next managed pre-commit
   vibe-ratchet config [--global | --cwd <dir>]   Show effective policy and mode source
   vibe-ratchet config [--global] mode [safe|refactor]   Read or set your repository or user mode
   vibe-ratchet config [--global] --unset mode    Restore inherited mode
@@ -29,12 +32,34 @@ const usage = `Usage: vibe-ratchet [--files <path>... | --staged | --base <ref>]
   Agents: codex, claude, antigravity, omp. CI: github, gitlab. Combine stages or repeat selectors.
   vibe-ratchet hook <codex|claude|antigravity>   Read a native Stop event from stdin`;
 
+type Stage = "staged" | "base" | "files" | "worktree";
+
+async function inspect(root: string, stage: Stage, managed: boolean, paths: string[], base?: string, limit?: number) {
+  if (stage === "staged" && managed && base === undefined) {
+    const { preCommit } = await import("./approval.js");
+    return preCommit(root);
+  }
+  const scope = stage === "files" ? selectedFiles(paths, root) : changedFiles(base, root, stage === "staged");
+  const result = lineRatchet(scope, root, { limit, userDefaults: scope.target !== "HEAD" });
+  return { scope, result, exceptions: [] as RatchetViolation[] };
+}
+
 async function run(argv: string[], origin: "cli" | "global" | "project" = "cli"): Promise<number> {
   const started = performance.now();
-  let check: { root: string; stage: "staged" | "base" | "files" | "worktree" } | undefined;
+  let check: { root: string; stage: Stage } | undefined;
   let json = argv.includes("--json") || argv.includes("--format=json") || argv[argv.indexOf("--format") + 1] === "json";
   try {
     const action = argv[0];
+    if (action === "allow-once") {
+      const args = argv.slice(1);
+      const flags = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+      if (flags.includes("--help") || flags.includes("-h")) {
+        console.log(usage);
+        return 0;
+      }
+      const { allowOnce } = await import("./approval.js");
+      return await allowOnce(args);
+    }
     if (action === "config" && !argv.includes("--help") && !argv.includes("-h")) {
       const { configure } = await import("./configure.js");
       configure(argv.slice(1));
@@ -114,24 +139,25 @@ async function run(argv: string[], origin: "cli" | "global" | "project" = "cli")
       origin = "project";
     }
     if (origin === "global") {
-      const { gitStage } = await import("./setup/git.js");
+      const { hasProjectHook } = await import("./setup/git.js");
       try {
-        const status = gitStage(root, true)?.status;
-        if (status === "installed" || status === "outdated") return 0;
+        if (hasProjectHook(root)) return 0;
       } catch (error) {
         console.error("Vibe Ratchet could not inspect the project hook:", (error as Error).message);
       }
     }
     check = { root, stage };
-    const scope = values.files
-      ? selectedFiles(positionals.map(file => path.resolve(cwd, file)), root)
-      : changedFiles(values.base, root, values.staged);
-    const result = lineRatchet(scope, root, { limit, userDefaults: scope.target !== "HEAD" });
+    const paths = positionals.map(file => path.resolve(cwd, file));
+    const { scope, result, exceptions } = await inspect(root, stage, origin !== "cli", paths, values.base, limit);
     const changedCount = scope.changes.length;
     const outcome = !result.ok ? "fail" : result.warnings.length ? "warn" : "pass";
     record(root, { scope: origin, started, stage, outcome, changed: changedCount, mode: result.mode, modeSource: result.modeSource,
-      violations: result.violations, warnings: result.warnings }, true);
-    const payload = { ...result, root, baseline: scope.baseline, target: scope.target, changed_count: changedCount };
+      violations: result.violations, warnings: result.warnings, exceptions }, true);
+    const payload = { ...result, root, baseline: scope.baseline, target: scope.target, changed_count: changedCount,
+      ...(exceptions.length ? { exceptions } : {}) };
+    if (!json) {
+      for (const file of exceptions) console.log("Vibe Ratchet: one-time exception applied to " + JSON.stringify(file.path));
+    }
     console.log(json ? JSON.stringify(payload, null, 2) : formatRatchetHuman(result, { changedCount, target: scope.target }));
     return result.ok ? 0 : 1;
   } catch (error) {

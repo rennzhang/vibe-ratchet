@@ -8,7 +8,7 @@ import type { Mode, RatchetViolation } from "./index.js";
 
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
-type Outcome = "warn" | "pass" | "fail" | "error" | "no-edits" | "uncertain" | "repair-requested" | "fixed" | "unknown" | "unresolved";
+type Outcome = "warn" | "pass" | "fail" | "error" | "no-edits" | "uncertain" | "repair-requested" | "fixed" | "unknown" | "unresolved" | "approved";
 export type Observation = {
   path: string; before: number; after?: number; allowed: number;
   formatOnlySuspected?: boolean;
@@ -21,7 +21,7 @@ type Check = {
   repairId?: string;
   observations?: Observation[];
   reason?: string;
-  stage: "stop" | "staged" | "base" | "files" | "worktree";
+  stage: "stop" | "staged" | "base" | "files" | "worktree" | "approval";
   outcome: Outcome;
   agent?: string;
   session?: string;
@@ -37,6 +37,7 @@ type Check = {
   mode?: Mode;
   modeSource?: string;
   warnings?: RatchetViolation[];
+  exceptions?: RatchetViolation[];
   violations?: RatchetViolation[];
   requested?: RatchetViolation[];
   fingerprint?: (file: RatchetViolation) => Fingerprint | undefined;
@@ -44,9 +45,10 @@ type Check = {
 };
 
 type Finding = Fingerprint & {
-  path: string; baseline: number | null; lines: number; allowed: number; warning: boolean; requested: boolean;
+  path: string; baseline: number | null; lines: number; allowed: number; warning: boolean; requested: boolean; exception?: boolean;
+  generated?: RatchetViolation["generated"];
 };
-export type LogEntry = Omit<Check, "started" | "fingerprint" | "warnings" | "violations" | "requested" | "scope" | "outcome"> & {
+export type LogEntry = Omit<Check, "started" | "fingerprint" | "warnings" | "exceptions" | "violations" | "requested" | "scope" | "outcome"> & {
   time: string;
   version?: string;
   verification?: boolean;
@@ -56,6 +58,7 @@ export type LogEntry = Omit<Check, "started" | "fingerprint" | "warnings" | "vio
   project: string;
   projectId: string;
   warnings?: number;
+  exceptions?: number;
   violations: number;
   requested: number;
   files: Finding[];
@@ -66,7 +69,7 @@ export function sessionKey(id: unknown) {
   if (typeof id === "string" && id) return createHash("sha256").update(id).digest("hex").slice(0, 12);
 }
 
-function directory() {
+export function stateDirectory() {
   const state = process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state");
   const dir = path.join(state, "vibe-ratchet");
   const stat = lstatSync(dir, { throwIfNoEntry: false });
@@ -94,13 +97,13 @@ export function record(cwd: string, check: Check, resolved = false) {
   if (process.env.VIBE_RATCHET_LOG === "0") return;
   try {
     const root = resolved ? cwd : resolveRepoRoot(cwd);
-    const dir = directory();
+    const dir = stateDirectory();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const now = new Date();
     const file = path.join(dir, "events-" + day(now) + ".jsonl");
     const stat = lstatSync(file, { throwIfNoEntry: false });
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Invalid log file");
-    const { started, violations = [], warnings = [], requested = [], fingerprint, modeSource, ...fields } = check;
+    const { started, violations = [], warnings = [], exceptions = [], requested = [], fingerprint, modeSource, ...fields } = check;
     const requestedSet = new Set(requested);
     const entry = {
       version, durationMs: Math.round(performance.now() - started),
@@ -109,10 +112,13 @@ export function record(cwd: string, check: Check, resolved = false) {
       time: now.toISOString(), project: path.basename(root), projectId: sessionKey(root), ...fields,
       modeSource: modeSource && path.isAbsolute(modeSource) ? "global" : modeSource,
       violations: violations.length, warnings: warnings.length, requested: requested.length,
-      files: [...requested, ...violations.filter(v => !requestedSet.has(v)), ...warnings].slice(0, 20).map(v => ({
+      ...(exceptions.length ? { exceptions: exceptions.length } : {}),
+      files: [...requested, ...exceptions, ...violations.filter(v => !requestedSet.has(v)), ...warnings].slice(0, 20).map(v => ({
         warning: warnings.includes(v),
+        ...(v.generated ? { generated: v.generated } : {}),
         path: v.path, baseline: v.baseline_lines, lines: v.lines, allowed: v.allowed_lines,
         requested: requestedSet.has(v),
+        ...(exceptions.includes(v) ? { exception: true } : {}),
         ...(requestedSet.has(v) ? fingerprint?.(v) : undefined),
       })),
     };
@@ -138,7 +144,7 @@ export function record(cwd: string, check: Check, resolved = false) {
 // Read newest first. A concurrent append may leave the last line incomplete.
 export function* readEvents(cwd?: string, days = 30): Iterable<LogEntry> {
   const project = cwd ? sessionKey(resolveRepoRoot(cwd)) : undefined;
-  const dir = directory();
+  const dir = stateDirectory();
   if (!lstatSync(dir, { throwIfNoEntry: false })) return;
   const first = day(new Date(Date.now() - (days - 1) * 86400000));
   const today = day(new Date());
@@ -195,8 +201,10 @@ export function printLogs(cwd?: string, limit = 20, json = false) {
       console.log("  " + JSON.stringify(item.path), item.before, "→", item.after ?? "?", "(allowed " + item.allowed + ")" + signal);
     }
     for (const file of entry.files ?? []) {
+      const label = file.generated ? "generated output (" + file.generated + ")" :
+        file.exception ? "one-time exception" : file.warning ? "advisory" : file.requested ? "repair requested" : "";
       console.log("  " + JSON.stringify(file.path), file.baseline ?? "new", "→", file.lines,
-        "(allowed " + file.allowed + ")", file.warning ? "advisory" : file.requested ? "repair requested" : "");
+        "(allowed " + file.allowed + ")", label);
     }
   }
 }

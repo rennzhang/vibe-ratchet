@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
@@ -94,6 +95,62 @@ test("global Stop uses personal settings and defers to an installed local handle
   assert.equal(JSON.parse(stop(command)).decision, "block");
 });
 
+test("inherited Codex Stop and global Stop share a linked worktree check even when delivery order changes", async t => {
+  const { home, root, git, installLocal, global, read, write, local, env } = fixture(t);
+  git("commit", "--allow-empty", "-qm", "base");
+  const cwd = path.join(home, "linked");
+  git("worktree", "add", "-q", "--detach", cwd);
+  global("init", "--agent", "codex");
+  installLocal("--agent", "codex");
+  symlinkSync(path.join(root, "node_modules"), path.join(cwd, "node_modules"), "junction");
+  write("linked/.ratchet.json", '{"limit":2}');
+  const inherited = read("repo/.codex/hooks.json").hooks.Stop[0].hooks[0].command;
+  const personal = read(".codex/hooks.json").hooks.Stop[0].hooks[0].command;
+  assert.equal(existsSync(path.join(cwd, ".codex/hooks.json")), false);
+
+  function stop(turn, retry = false, session = "S") {
+    const content = retry ? "ok\n" : "a\nb\nc\n";
+    const file = write("linked/new.ts", content);
+    const changes = { [file]: { type: "add", content } };
+    const item = { type: "FileChange", status: "completed", changes };
+    const transcript_path = write("turn.jsonl", JSON.stringify({ type: "event_msg",
+      payload: { type: "item_completed", turn_id: turn, item } }));
+    const input = JSON.stringify({ cwd, transcript_path, session_id: session, turn_id: turn, stop_hook_active: retry });
+    return async command => {
+      const result = promisify(execFile)("sh", ["-c", command], { cwd, env });
+      result.child.stdin.end(input);
+      return (await result).stdout;
+    };
+  }
+
+  const first = stop("first");
+  assert.equal(JSON.parse(await first(personal)).decision, "block");
+  assert.equal(await first(inherited), "");
+  const retry = stop("first", true);
+  assert.equal(await retry(inherited), "");
+  assert.equal(await retry(personal), "");
+  const [fixed, request, ...others] = JSON.parse(local("logs", "--json"));
+  assert.equal(others.length, 0);
+  assert.equal(fixed.outcome, "fixed");
+  assert.equal(fixed.repairId, request.repairId);
+  assert.equal(JSON.parse(await stop("next")(inherited)).decision, "block");
+  assert.equal(JSON.parse(await stop("next", false, "other")(personal)).decision, "block");
+
+  const parallel = stop("parallel");
+  const replies = await Promise.all([parallel(personal), parallel(inherited)]);
+  assert.deepEqual(replies.filter(Boolean).map(reply => JSON.parse(reply).decision), ["block"]);
+  assert.equal(JSON.parse(local("logs", "--json")).length, 5);
+
+  env.VIBE_RATCHET_LOG = "0";
+  const expired = write("state/vibe-ratchet/codex-stops/" + "a".repeat(64), "");
+  utimesSync(expired, 1, 1);
+  const silent = stop("no-log");
+  assert.equal(JSON.parse(await silent(inherited)).decision, "block");
+  assert.equal(await silent(personal), "");
+  assert.equal(existsSync(expired), false);
+  assert.equal(JSON.parse(local("logs", "--json")).length, 5);
+});
+
 test("project rules replace personal rules and branch checks ignore personal settings", t => {
   const { write, global, local, git, run } = fixture(t);
   write(".config/vibe-ratchet/config.json", '{"limit":2,"exclude":["ignored.ts"]}');
@@ -143,6 +200,137 @@ test("named Git hook coexists with a custom hook, checks the first index, and yi
   assert.equal(git("config", "core.hooksPath").trim(), ".githooks");
   assert.doesNotMatch(git("hook", "list", "pre-commit"), /vibe-ratchet/);
   local("doctor", "--git");
+});
+
+// Exercise the real CLI prompt with terminal streams in an isolated child.
+function confirmOnce(repo, names, answer = "yes") {
+  const script = [
+    'import { pathToFileURL } from "node:url";',
+    'process.stdin.isTTY = process.stdout.isTTY = true;',
+    'await import(pathToFileURL(process.argv[1]));',
+  ].join("\n");
+  return repo.run(process.execPath, ["--input-type=module", "-e", script, cli, "allow-once", "--", ...names],
+    answer === "yes" ? 0 : 1, repo.root, answer + "\n");
+}
+
+test("one-time approval applies only to the chosen staged version at the next project hook", t => {
+  const repo = fixture(t);
+  const { run, root, write, local, git, installLocal } = repo;
+  const name = "scripts/build output.js";
+  write("repo/.ratchet.json", '{"limit":2}');
+  git("add", ".ratchet.json");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD").trim();
+  write("repo/.git/hooks/pre-commit", "#!/bin/sh\necho other-hook\n", 0o755);
+  installLocal("--git");
+  write("repo/" + name, "a\nb\nc\n");
+  git("add", name);
+  write("repo/" + name, "unstaged\n");
+  assert.match(run(process.execPath, [cli, "allow-once", name], 2, root, "yes\n"), /interactive terminal/);
+  assert.match(run(process.execPath, [cli, "allow-once", "*.js"], 2), /repository-relative/);
+  assert.match(confirmOnce(repo, [name], ""), /Cancelled/);
+  const blocked = run("git", ["commit", "-qm", "blocked"], 1);
+  assert.match(blocked, /ask the user/i);
+  assert.match(blocked, /Leave the changes staged and stop/);
+  assert.match(blocked, /Never bypass Git hooks/);
+  assert.match(blocked, /allow-once/);
+  assert.match(confirmOnce(repo, [name]), /3\/2 lines/);
+  assert.doesNotMatch(run(process.execPath, [cli, "--staged"], 1), /applied/);
+  const output = git("commit", "-qm", "approved");
+  assert.match(output, /other-hook/);
+  assert.match(output, /one-time exception applied/);
+  assert.equal(git("show", "HEAD:" + name), "a\nb\nc\n");
+  assert.match(run(process.execPath, [cli, "--base", base], 1), /build output/);
+  const stats = JSON.parse(local("stats", "--cwd", ".", "--json"));
+  assert.equal(stats.approvedFiles, 1);
+  assert.equal(stats.exemptedFiles, 1);
+  assert.equal(stats.gitBlocked, 1);
+  assert.equal(stats.checks, 4);
+  const logs = JSON.parse(local("logs", "--json"));
+  assert.equal(logs[1].files[0].exception, true);
+  assert.equal(logs[1].violations, 0);
+  assert.equal(logs[3].stage, "approval");
+});
+
+test("changing the staged bytes or baseline invalidates an approval, even with equal line counts", t => {
+  const repo = fixture(t);
+  const { run, write, git, installLocal } = repo;
+  installLocal("--git");
+  write(".config/vibe-ratchet/config.json", '{"limit":2}');
+  write("repo/a.ts", "1\n2\n3\n");
+  git("add", "a.ts");
+  confirmOnce(repo, ["a.ts"]);
+  write("repo/a.ts", "3\n2\n1\n");
+  git("add", "a.ts");
+  assert.match(run("git", ["commit", "-qm", "different"], 1), /no longer matches/);
+  write("repo/a.ts", "1\n2\n3\n");
+  git("add", "a.ts");
+  assert.doesNotMatch(run("git", ["commit", "-qm", "replay"], 1), /applied/);
+  confirmOnce(repo, ["a.ts"]);
+  const tree = git("mktree").trim();
+  const parent = git("commit-tree", tree, "-m", "new base").trim();
+  git("update-ref", "HEAD", parent);
+  assert.match(run("git", ["commit", "-qm", "new baseline"], 1), /no longer matches/);
+});
+
+test("approval never waives another file and cannot be replayed after a failed check", t => {
+  const repo = fixture(t);
+  const { run, write, git, global, installLocal } = repo;
+  if (git("help", "--config").includes("hook.<friendly-name>.event")) global("init", "--git");
+  else installLocal("--git");
+  for (const file of ["a.ts", "b.ts"]) write("repo/" + file, "x\n".repeat(801));
+  git("add", "a.ts", "b.ts");
+  confirmOnce(repo, ["a.ts"]);
+  const blocked = run("git", ["commit", "-qm", "mixed"], 1);
+  assert.match(blocked, /exception applied to "a.ts"/);
+  assert.match(blocked, /"b.ts": new/);
+  assert.match(run("git", ["commit", "-qm", "retry"], 1), /"a.ts": new/);
+  confirmOnce(repo, ["a.ts", "b.ts"]);
+  assert.equal(git("commit", "-qm", "approved").match(/exception applied/g).length, 2);
+});
+
+test("expired approvals fail closed and concurrent pre-commit checks can only claim once", async t => {
+  const repo = fixture(t);
+  const { home, write, git, run, root, env, installLocal } = repo;
+  installLocal("--git");
+  write("repo/a.ts", "a\n".repeat(801));
+  git("add", "a.ts");
+  confirmOnce(repo, ["a.ts"]);
+  const dir = path.join(home, "state/vibe-ratchet");
+  const name = readdirSync(dir).find(name => name.startsWith("allow-once-"));
+  const pending = path.join(dir, name);
+  const approval = JSON.parse(readFileSync(pending, "utf8"));
+  assert.doesNotMatch(JSON.stringify(approval), /a\.ts/);
+  writeFileSync(pending, JSON.stringify({ ...approval, expires: Date.now() - 1 }));
+  assert.match(run("git", ["hook", "run", "pre-commit"], 1), /expired/);
+  assert.equal(existsSync(pending), false);
+  confirmOnce(repo, ["a.ts"]);
+  const invoke = () => promisify(execFile)("git", ["hook", "run", "pre-commit"], { cwd: root, env });
+  const results = await Promise.allSettled([invoke(), invoke()]);
+  const success = results.find(result => result.status === "fulfilled");
+  const failure = results.find(result => result.status === "rejected");
+  assert.match(success.value.stderr, /one-time exception applied/);
+  assert.match(failure.reason.stderr, /vibe-ratchet FAIL/);
+});
+
+test("linked worktrees with shared project and global hooks use only their own approval once", t => {
+  const repo = fixture(t);
+  const { home, root, git, write, run, global, installLocal } = repo;
+  git("commit", "--allow-empty", "-qm", "base");
+  const cwd = path.join(home, "linked");
+  git("worktree", "add", "-q", "--detach", cwd);
+  if (git("help", "--config").includes("hook.<friendly-name>.event")) global("init", "--git");
+  installLocal("--git");
+  symlinkSync(path.join(root, "node_modules"), path.join(cwd, "node_modules"), "junction");
+  for (const dir of [root, cwd]) {
+    write(path.join(path.basename(dir), "a.ts"), "x\n".repeat(801));
+    run("git", ["add", "a.ts"], 0, dir);
+  }
+  confirmOnce(repo, ["a.ts"]);
+  assert.match(run("git", ["commit", "-qm", "wrong tree"], 1, cwd), /vibe-ratchet FAIL/);
+  confirmOnce({ ...repo, root: cwd }, ["a.ts"]);
+  assert.match(run("git", ["commit", "-qm", "linked"], 0, cwd), /one-time exception applied/);
+  assert.match(git("commit", "-qm", "main"), /one-time exception applied/);
 });
 
 test("installed Claude, Antigravity and OMP entries return native repair decisions", t => {
@@ -218,6 +406,32 @@ test("mode inherits by key, private exceptions work both ways and unset restores
   assert.equal(config().config.mode, "safe");
   global("config", "--unset", "mode");
   assert.deepEqual(read(".config/vibe-ratchet/config.json"), { limit: 12, exclude: ["*.ts"] });
+});
+
+test("managed Git warns on generated files, blocks mixed source and reads only staged evidence", t => {
+  const { write, git, run, local, installLocal } = fixture(t);
+  write("repo/.ratchet.json", '{"limit":2}');
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD").trim();
+  installLocal("--git");
+  const generated = "#!/usr/bin/env node\n// Code generated by catalog. DO NOT EDIT.\nrun();\n";
+  write("repo/cli.js", generated);
+  write("repo/other.ts", "a\nb\nc\n");
+  git("add", "cli.js", "other.ts");
+  write("repo/cli.js", "a\nb\nc\n");
+  write("repo/other.ts", generated);
+  const blocked = run("git", ["commit", "-qm", "mixed"], 1);
+  assert.match(blocked, /Warning: "cli.js": new → 3.*generator header/);
+  assert.match(blocked, /"other.ts".*Reduce/);
+  assert.doesNotMatch(blocked, /null →/);
+  git("restore", "--staged", "other.ts");
+  assert.match(git("commit", "-qm", "output"), /WARN/);
+  assert.equal(JSON.parse(local("--base", base, "--json")).warnings[0].generated, "header");
+  const events = JSON.parse(local("logs", "--json"));
+  const warning = events.find(e => e.stage === "staged" && e.outcome === "warn");
+  assert.equal(warning.files[0].generated, "header");
+  assert.equal(warning.files[0].warning, true);
 });
 
 test("safe only warns for legacy growth, refactor enforces it, CI uses its baseline mode", t => {

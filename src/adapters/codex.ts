@@ -1,5 +1,35 @@
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { Edit, HookEvent, Turn } from "../hooks/types.js";
 import { readTranscript } from "../hooks/transcript.js";
+import { stateDirectory } from "../log.js";
+
+// A host can inherit a project command from the main checkout while the
+// linked worktree has no such hook. Either command may be the only one run.
+export function claimStop(root: string, session: string, turn: string, retry: boolean) {
+  const key = JSON.stringify([root, session, turn, retry, process.env.VIBE_RATCHET_VERIFICATION === "1"]);
+  const name = createHash("sha256").update(key).digest("hex");
+  const dir = path.join(stateDirectory(), "codex-stops");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(dir).isDirectory()) throw new Error("Invalid Codex Stop directory");
+
+  // Cover two 15-second hook timeouts. Keep only empty, short-lived markers.
+  const cutoff = Date.now() - 30_000;
+  for (const entry of readdirSync(dir)) {
+    if (!/^[a-f0-9]{64}$/.test(entry)) continue;
+    const file = path.join(dir, entry);
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.mtimeMs < cutoff) rmSync(file, { force: true });
+  }
+  try {
+    writeFileSync(path.join(dir, name), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+}
 
 export function stop(event: HookEvent) {
   if (event.hook_event_name && event.hook_event_name !== "Stop") return;

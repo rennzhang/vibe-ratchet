@@ -136,11 +136,19 @@ function collect(rows: HookEvent[], getFull: (index: number) => HookEvent | unde
         }
         Object.assign(edit, "Edits" in args ? batch(changes, receipt) : single(args, encoded, receipt));
       } else {
-        if (/^Created file(?:\.| file:\/\/[^\r\n]+)$/m.test(result.content ?? "")) {
-          edit.added = true;
-          edit.before = null;
+        const append = args.Append === true || args.Append === "true";
+        const overwrite = args.Overwrite === true || args.Overwrite === "true";
+        if (append) {
+          edit.uncertain = true;
+        } else {
+          // write_file reports "Created file." even when overwriting an existing path.
+          if (!overwrite && /^Created file(?:\.| file:\/\/[^\r\n]+)$/m.test(result.content ?? "")) {
+            edit.added = true;
+            edit.before = null;
+          }
+          edit.after = stringArgument(args.Content ?? args.CodeContent, encoded);
+          if (edit.after !== undefined && !edit.added) edit.fullWrite = true;
         }
-        edit.after = stringArgument(args.Content ?? args.CodeContent, encoded);
       }
       edits.push(edit);
     }
@@ -151,7 +159,13 @@ function collect(rows: HookEvent[], getFull: (index: number) => HookEvent | unde
 export function extract(event: HookEvent): Turn {
   const rows = readTranscript(event.transcriptPath);
   const start = rows.findLastIndex(row => row.type === "USER_INPUT");
-  if (start < 0) throw new Error("Cannot identify the current Antigravity prompt");
+  if (start < 0) {
+    // Subagent transcripts can start with a SYSTEM message and no USER_INPUT.
+    // Keep failing closed when a CHECKPOINT suggests truncated history.
+    if (rows[0]?.type === "SYSTEM_MESSAGE" && rows[0]?.source === "SYSTEM" &&
+        !rows.some(row => row.type === "CHECKPOINT")) return { edits: [] };
+    throw new Error("Cannot identify the current Antigravity prompt");
+  }
   let full: Map<number, HookEvent> | undefined;
   function getFull(index: number) {
     if (basename(event.transcriptPath) !== "transcript.jsonl") return;

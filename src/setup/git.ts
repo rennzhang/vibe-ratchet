@@ -46,14 +46,15 @@ function editHook(raw: string | undefined, husky: boolean) {
   return { status: "absent", install: shebang + before + body + after } as const;
 }
 
-export function gitStage(root: string, discover = false) {
+function hookLocation(root: string) {
   const hooks = path.resolve(root, gitRead(root, ["rev-parse", "--git-path", "hooks"]).trimEnd());
   // Husky v9 generates .husky/_/pre-commit from the user's .husky/pre-commit.
   const husky = path.basename(hooks) === "_" && path.basename(path.dirname(hooks)) === ".husky";
   const file = path.join(husky ? path.dirname(hooks) : hooks, "pre-commit");
-  // A linked worktree can share the parent checkout's hooks. Leave those
-  // outside the scan, but still reject an explicit request to change them.
-  if (discover && !file.startsWith(root + path.sep)) return;
+  return { file, husky };
+}
+
+function inspectHook(root: string, file: string, husky: boolean, discover: boolean) {
   const raw = readFile(root, file);
   if (discover && !raw?.includes("vibe-ratchet")) return;
   const upgraded = raw?.replace("\n" + legacy + "\n" + end, "\n" + check + "\n" + end);
@@ -61,6 +62,28 @@ export function gitStage(root: string, discover = false) {
   const mode = raw === undefined ? 0o755 : lstatSync(file).mode & 0o777;
   const managed = upgraded !== raw && plan.status === "installed" ? "outdated" : plan.status;
   const status = !husky && !(mode & 0o100) ? "drift" : managed;
+  return { status, raw, plan, mode, upgraded };
+}
+
+// Git runs the common hook in linked worktrees too. Only inspect it here:
+// setup and uninstall must never edit a hook outside the checkout.
+export function hasProjectHook(root: string) {
+  const { file, husky } = hookLocation(root);
+  let boundary = root;
+  if (!file.startsWith(root + path.sep)) {
+    boundary = path.resolve(root, gitRead(root, ["rev-parse", "--git-common-dir"]).trimEnd());
+    if (file !== path.join(boundary, "hooks", "pre-commit")) return false;
+  }
+  const status = inspectHook(boundary, file, husky, true)?.status;
+  return status === "installed" || status === "outdated";
+}
+
+export function gitStage(root: string, discover = false) {
+  const { file, husky } = hookLocation(root);
+  if (discover && !file.startsWith(root + path.sep)) return;
+  const hook = inspectHook(root, file, husky, discover);
+  if (!hook) return;
+  const { status, raw, plan, mode, upgraded } = hook;
   return {
     path: file,
     status,
