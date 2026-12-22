@@ -1,19 +1,40 @@
 {
   "name": "vibe-ratchet",
-  "version": "0.3.0-dev.7",
+  "version": "0.3.0",
   "description": "Keep oversized files from growing. Git-based line limits for people and coding agents.",
   "license": "MIT",
   "type": "module",
-  "repository": { "type": "git", "url": "git+https://github.com/rennzhang/vibe-ratchet.git" },
-  "keywords": ["git", "lint", "ratchet", "code-quality", "cli"],
-  "engines": { "node": ">=22.20.0" },
-  "bin": { "vibe-ratchet": "dist/cli.js" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rennzhang/vibe-ratchet.git"
+  },
+  "keywords": [
+    "git",
+    "lint",
+    "ratchet",
+    "code-quality",
+    "cli"
+  ],
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "bin": {
+    "vibe-ratchet": "dist/cli.js"
+  },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./omp": { "types": "./dist/adapters/omp-extension.d.ts", "default": "./dist/adapters/omp-extension.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./omp": {
+      "types": "./dist/adapters/omp-extension.d.ts",
+      "default": "./dist/adapters/omp-extension.js"
+    }
   },
   "types": "dist/index.d.ts",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build",
