@@ -85,21 +85,35 @@ export function inspectChanges(scope: ChangeSet, root: string, options: RatchetO
   });
   const base = treeFiles(root, scope.baseline, oversized.filter(item => item.previousCap !== undefined)
     .map(item => item.original));
+  const mergeParentTrees = (scope.mergeParents ?? []).map(parent =>
+    treeFiles(root, parent, oversized.map(item => item.change.path)),
+  );
   const violations: RatchetViolation[] = [];
   const warnings: RatchetViolation[] = [];
   const legacyPaths = new Set<string>();
   for (const { change, lines, cap, original, previousCap, evidence } of oversized) {
-    const hash = previousCap === undefined ? undefined : base.get(original);
-    const prior = hash ? gitRead(root, ["cat-file", "blob", hash]) : undefined;
-    const before = prior === undefined ? null : lineCount(prior);
-    const legacy = before !== null && previousCap !== undefined && before > previousCap;
-    const allowed = legacy ? Math.max(before, cap) : cap;
+    const baseHash = previousCap === undefined ? undefined : base.get(original);
+    const basePrior = baseHash ? gitRead(root, ["cat-file", "blob", baseHash]) : undefined;
+    let before: number | null = basePrior === undefined ? null : lineCount(basePrior);
+    let priorHadGenerated = basePrior !== undefined && Boolean(generatedOutput(original, basePrior));
+    let effectivePrevCap = previousCap;
+    for (const parentTree of mergeParentTrees) {
+      const parentHash = parentTree.get(change.path);
+      if (!parentHash) continue;
+      const parentPrior = gitRead(root, ["cat-file", "blob", parentHash]);
+      const parentLines = lineCount(parentPrior);
+      if (before === null || parentLines > before) before = parentLines;
+      if (generatedOutput(change.path, parentPrior)) priorHadGenerated = true;
+      if (effectivePrevCap === undefined) effectivePrevCap = cap;
+    }
+    const legacy = before !== null && effectivePrevCap !== undefined && before > effectivePrevCap;
+    const allowed = legacy && before !== null ? Math.max(before, cap) : cap;
     if (lines <= allowed) continue;
     if (legacy) legacyPaths.add(change.path);
     // Adding a banner to existing hand-written code must not relax its limit.
-    const isNew = change.status === "A" || change.status === "?";
+    const isNew = (change.status === "A" || change.status === "?") && before === null;
     let generated = evidence;
-    if (generated && !isNew && (prior === undefined || !generatedOutput(original, prior))) generated = undefined;
+    if (generated && !isNew && !priorHadGenerated) generated = undefined;
     const findings = generated || (legacy && mode === "safe") ? warnings : violations;
     findings.push({
       ...(generated ? { generated } : {}),

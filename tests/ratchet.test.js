@@ -357,3 +357,52 @@ test("specified files retain staged and unstaged rename budgets", () => {
   git("add", "target.ts", "source.ts");
   inspect();
 });
+
+test("staged merge skips untouched upstream files and checks conflict resolutions against max(HEAD, MERGE_HEAD)", () => {
+  write("shared.ts", source(820));
+  write("upstream-legacy.ts", source(850));
+  commitAll();
+  const mainBranch = git("rev-parse", "--abbrev-ref", "HEAD").trim();
+
+  git("checkout", "-b", "feature");
+  write("shared.ts", "// feature change\n" + source(819));
+  write("feature-only.ts", source(20));
+  commitAll();
+
+  git("checkout", mainBranch);
+  write("upstream-new.ts", source(910));
+  write("upstream-legacy.ts", source(920));
+  write("shared.ts", "// upstream change\n" + source(839));
+  commitAll();
+
+  git("checkout", "feature");
+  const merge = spawnSync("git", ["merge", "--no-commit", mainBranch], { cwd: root, encoding: "utf8" });
+  assert.notEqual(merge.status, 0, "shared.ts should conflict");
+
+  // 1. Resolve conflict within max(820, 840) = 840 -> untouched upstream-new.ts (910) & upstream-legacy.ts (920) are skipped.
+  write("shared.ts", "// resolved\n" + source(839));
+  git("add", "shared.ts");
+  const clean = check("--staged");
+  assert.equal(clean.status, 0, JSON.stringify(clean));
+  assert.equal(clean.violations.length, 0);
+
+  // 2. Growing the conflict-resolved file beyond max(HEAD, MERGE_HEAD) is still caught.
+  write("shared.ts", "// resolved\n" + source(841));
+  git("add", "shared.ts");
+  const grown = check("--staged");
+  assert.equal(grown.status, 1);
+  assert.equal(grown.violations.length, 1);
+  assert.equal(grown.violations[0].path, "shared.ts");
+  assert.equal(grown.violations[0].baseline_lines, 840);
+  assert.equal(grown.violations[0].allowed_lines, 840);
+
+  // 3. Slipping a brand-new oversized file into the merge commit is still blocked.
+  write("shared.ts", "// resolved\n" + source(839));
+  write("slipped-in.ts", source(850));
+  git("add", "shared.ts", "slipped-in.ts");
+  const slipped = check("--staged");
+  assert.equal(slipped.status, 1);
+  assert.equal(slipped.violations.length, 1);
+  assert.equal(slipped.violations[0].path, "slipped-in.ts");
+  assert.equal(slipped.violations[0].allowed_lines, 800);
+});

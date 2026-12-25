@@ -1,10 +1,10 @@
-import { lstatSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export type Change = { status: string; path: string; old_path?: string };
-export type ChangeSet = { baseline: string; target: "worktree" | "index" | "HEAD"; changes: Change[] };
+export type ChangeSet = { baseline: string; mergeParents?: string[]; target: "worktree" | "index" | "HEAD"; changes: Change[] };
 
 export class InvalidBaseError extends Error {}
 
@@ -112,6 +112,30 @@ function unstagedMoves(root: string, baseline: string, changes: Map<string, Chan
   }
 }
 
+function readMergeParents(root: string): string[] {
+  const mergeHeadPath = gitRead(root, ["rev-parse", "--git-path", "MERGE_HEAD"]).trim();
+  const full = path.resolve(root, mergeHeadPath);
+  if (!isRegularFile(full)) return [];
+  return readFileSync(full, "utf8")
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => /^[a-f0-9]{40,64}$/i.test(line));
+}
+
+function filterVerbatimMergeChanges(root: string, changes: Change[], parents: string[]): Change[] {
+  if (!parents.length || !changes.length) return changes;
+  const nonDeleted = changes.filter(change => change.status !== "D").map(change => change.path);
+  if (!nonDeleted.length) return changes;
+  const indexBlobs = treeFiles(root, ":index", nonDeleted);
+  const parentMaps = parents.map(parent => treeFiles(root, parent, nonDeleted));
+  return changes.filter(change => {
+    if (change.status === "D") return true;
+    const blob = indexBlobs.get(change.path);
+    if (!blob) return true;
+    return !parentMaps.some(map => map.get(change.path) === blob);
+  });
+}
+
 export function changedFiles(base: string | undefined, root: string, staged = false): ChangeSet {
   if (staged && base !== undefined) throw new InvalidBaseError("Choose --staged or --base, not both");
   const baseline = comparisonBase(root, base);
@@ -121,8 +145,11 @@ export function changedFiles(base: string | undefined, root: string, staged = fa
   if (gitRead(root, ["ls-files", "--unmerged", "-z"])) {
     throw new InvalidBaseError("Resolve Git conflicts before running the check");
   }
+  const parents = readMergeParents(root);
   if (staged) {
-    return { baseline, target: "index", changes: parseChanges(gitRead(root, [...diff, "--cached", baseline, "--"])) };
+    const raw = parseChanges(gitRead(root, [...diff, "--cached", baseline, "--"]));
+    const changes = filterVerbatimMergeChanges(root, raw, parents);
+    return { baseline, ...(parents.length ? { mergeParents: parents } : {}), target: "index", changes };
   }
   const changes = new Map(parseChanges(gitRead(root, [...diff, baseline, "--"])).map(item => [item.path, item]));
   const untracked = gitRead(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").slice(0, -1);
@@ -131,7 +158,12 @@ export function changedFiles(base: string | undefined, root: string, staged = fa
     const current = changes.get(file);
     if (!current || current.status === "D") changes.set(file, { status: current ? "M" : "?", path: file });
   }
-  return { baseline, target: "worktree", changes: [...changes.values()].sort((left, right) => left.path.localeCompare(right.path)) };
+  return {
+    baseline,
+    ...(parents.length ? { mergeParents: parents } : {}),
+    target: "worktree",
+    changes: [...changes.values()].sort((left, right) => left.path.localeCompare(right.path)),
+  };
 }
 
 // Keep pathspecs literal. Only a possible move needs the other side of the repository diff.
