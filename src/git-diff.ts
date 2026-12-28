@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 export type Change = { status: string; path: string; old_path?: string };
-export type ChangeSet = { baseline: string; mergeParents?: string[]; target: "worktree" | "index" | "HEAD"; changes: Change[] };
+export type ChangeSet = { baseline: string; mergeParents?: string[]; autoMerge?: string; target: "worktree" | "index" | "HEAD"; changes: Change[] };
 
 export class InvalidBaseError extends Error {}
 
@@ -122,6 +122,16 @@ function readMergeParents(root: string): string[] {
     .filter(line => /^[a-f0-9]{40,64}$/i.test(line));
 }
 
+function readAutoMerge(root: string): string | undefined {
+  const autoMergePath = gitRead(root, ["rev-parse", "--git-path", "AUTO_MERGE"]).trim();
+  if (!isRegularFile(path.resolve(root, autoMergePath))) return undefined;
+  try {
+    return gitRead(root, ["rev-parse", "--verify", "AUTO_MERGE^{tree}"]).trim();
+  } catch {
+    return undefined;
+  }
+}
+
 function filterVerbatimMergeChanges(root: string, changes: Change[], parents: string[]): Change[] {
   if (!parents.length || !changes.length) return changes;
   const nonDeleted = changes.filter(change => change.status !== "D").map(change => change.path);
@@ -149,7 +159,14 @@ export function changedFiles(base: string | undefined, root: string, staged = fa
   if (staged) {
     const raw = parseChanges(gitRead(root, [...diff, "--cached", baseline, "--"]));
     const changes = filterVerbatimMergeChanges(root, raw, parents);
-    return { baseline, ...(parents.length ? { mergeParents: parents } : {}), target: "index", changes };
+    const autoMerge = parents.length ? readAutoMerge(root) : undefined;
+    return {
+      baseline,
+      ...(parents.length ? { mergeParents: parents } : {}),
+      ...(autoMerge ? { autoMerge } : {}),
+      target: "index",
+      changes,
+    };
   }
   const changes = new Map(parseChanges(gitRead(root, [...diff, baseline, "--"])).map(item => [item.path, item]));
   const untracked = gitRead(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").slice(0, -1);

@@ -27,17 +27,17 @@ const usage = `Usage: vibe-ratchet [--files <path>... | --staged | --base <ref>]
   vibe-ratchet stats [--cwd <dir>] [--days <1-30>] [--json]   Summarize local checks (default 7 UTC days)
   vibe-ratchet logs [--cwd <dir>] [--limit <1-500>] [--json]   Recent local checks, newest first
   vibe-ratchet init | doctor | uninstall [--global | --cwd <dir>] [--all | --agents | --agent <name> | --git | --ci <provider>]
-  --global        Manage user integrations outside a project. Global Git requires named hooks.
+  --global        Manage user integrations outside a project. Default init installs detected agents; add --git or --all for global Git (requires named hooks).
   --agents        Select detected agents for installation, all four for doctor or uninstall.
   Agents: codex, claude, antigravity, omp. CI: github, gitlab. Combine stages or repeat selectors.
   vibe-ratchet hook <codex|claude|antigravity>   Read a native Stop event from stdin`;
 
 type Stage = "staged" | "base" | "files" | "worktree";
 
-async function inspect(root: string, stage: Stage, managed: boolean, paths: string[], base?: string, limit?: number) {
-  if (stage === "staged" && managed && base === undefined) {
+async function inspect(root: string, stage: Stage, origin: "cli" | "global" | "project", paths: string[], base?: string, limit?: number) {
+  if (stage === "staged" && origin !== "cli" && base === undefined) {
     const { preCommit } = await import("./approval.js");
-    return preCommit(root);
+    return preCommit(root, origin);
   }
   const scope = stage === "files" ? selectedFiles(paths, root) : changedFiles(base, root, stage === "staged");
   const result = lineRatchet(scope, root, { limit, userDefaults: scope.target !== "HEAD" });
@@ -148,7 +148,7 @@ async function run(argv: string[], origin: "cli" | "global" | "project" = "cli")
     }
     check = { root, stage };
     const paths = positionals.map(file => path.resolve(cwd, file));
-    const { scope, result, exceptions } = await inspect(root, stage, origin !== "cli", paths, values.base, limit);
+    const { scope, result, exceptions } = await inspect(root, stage, origin, paths, values.base, limit);
     const changedCount = scope.changes.length;
     const outcome = !result.ok ? "fail" : result.warnings.length ? "warn" : "pass";
     record(root, { scope: origin, started, stage, outcome, changed: changedCount, mode: result.mode, modeSource: result.modeSource,

@@ -103,7 +103,7 @@ vibe-ratchet doctor --global
 vibe-ratchet uninstall --global
 ```
 
-Global setup detects agent executables on PATH and registers Git's named pre-commit hook when supported. Use `--agents`, `--agent claude,agy` or `--git` to select stages. CI is project-only. Global agent files use the standard locations under the home directory:
+Global setup detects agent executables on PATH by default. Add `--git` or `--all` to also register Git's named pre-commit hook when supported. Use `--agents`, `--agent claude,agy` or `--git` to select stages. CI is project-only. Global agent files use the standard locations under the home directory:
 
 - Codex `.codex/hooks.json`
 - Claude Code `.claude/settings.json`
@@ -112,7 +112,9 @@ Global setup detects agent executables on PATH and registers Git's named pre-com
 
 Global handlers defer to a matching managed project integration. Keep project hooks trusted and the local package installed. Agent trust remains a separate step. Outside a Git worktree, global agent handlers skip the check.
 
-Global Git setup uses `hook.vibe-ratchet.event` and `hook.vibe-ratchet.command` alongside existing hooks. Git introduced named hooks in 2.54. Older Git clients require project setup for Git hooks. Agent setup works independently. Automatic selection reports this and skips Git. Explicit `--git` or `--all` fails before installation. Named hooks run before the traditional hook file, so use the project integration when a later hook rewrites the index.
+Global Git setup uses `hook.vibe-ratchet.event` and `hook.vibe-ratchet.command` alongside existing hooks. Git introduced named hooks in 2.54. Older Git clients require project setup for Git hooks. Agent setup works independently. Explicit `--git` or `--all` fails before installation when Git lacks named hooks. Named hooks run before the traditional hook file, so use the project integration when a later hook rewrites the index.
+
+Because global Git hooks apply to every repository on the machine—including temporary test repositories—prefer scoping them to your workspace directories with Git's native `includeIf` (for example, `[includeIf "gitdir:~/projects/"]`), disabling per repository with `git config hook.vibe-ratchet.enabled false`, and isolating automated Git test fixtures with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`.
 
 ## Install project integrations
 
@@ -161,6 +163,8 @@ Missing turn evidence, inconsistent snapshots and known pre-existing violations 
 ### Git and CI
 
 Pre-commit checks the final index with `--staged` after an existing shell hook succeeds. Setup supports repository-local hooks and Husky's `.husky/_` layout. For a shared hooks directory or a non-shell hook, integrate `npx --no-install vibe-ratchet --staged` in your existing runner.
+
+During a Git merge commit (`MERGE_HEAD`), `--staged` skips files copied verbatim from a merge parent and measures edited files against `max(HEAD, MERGE_HEAD)`. If Git wrote an `AUTO_MERGE` tree and a staged file matches `AUTO_MERGE` byte-for-byte without conflict markers, an over-budget auto-merge emits a warning instead of blocking the merge commit so refactoring can happen in a clean follow-up commit. Hand-edited conflict resolutions and newly added oversized files remain blocked.
 
 GitHub Actions uses the PR head and base SHA. GitLab uses the MR diff base and source head, including merged-result pipelines. Both require the comparison history and fail on a missing base. The generated jobs run a pinned npm version from a temporary directory. **The pinned version must be available in the runner's registry.** For local validation before publication, run the packed CLI with `--base <ref>` in a checkout of the source head.
 

@@ -47,6 +47,7 @@ type Check = {
 type Finding = Fingerprint & {
   path: string; baseline: number | null; lines: number; allowed: number; warning: boolean; requested: boolean; exception?: boolean;
   generated?: RatchetViolation["generated"];
+  autoMerged?: boolean;
 };
 export type LogEntry = Omit<Check, "started" | "fingerprint" | "warnings" | "exceptions" | "violations" | "requested" | "scope" | "outcome"> & {
   time: string;
@@ -116,6 +117,7 @@ export function record(cwd: string, check: Check, resolved = false) {
       files: [...requested, ...exceptions, ...violations.filter(v => !requestedSet.has(v)), ...warnings].slice(0, 20).map(v => ({
         warning: warnings.includes(v),
         ...(v.generated ? { generated: v.generated } : {}),
+        ...(v.auto_merged ? { autoMerged: true } : {}),
         path: v.path, baseline: v.baseline_lines, lines: v.lines, allowed: v.allowed_lines,
         requested: requestedSet.has(v),
         ...(exceptions.includes(v) ? { exception: true } : {}),
@@ -202,6 +204,7 @@ export function printLogs(cwd?: string, limit = 20, json = false) {
     }
     for (const file of entry.files ?? []) {
       const label = file.generated ? "generated output (" + file.generated + ")" :
+        file.autoMerged ? "auto-merged" :
         file.exception ? "one-time exception" : file.warning ? "advisory" : file.requested ? "repair requested" : "";
       console.log("  " + JSON.stringify(file.path), file.baseline ?? "new", "→", file.lines,
         "(allowed " + file.allowed + ")", label);

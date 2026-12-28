@@ -141,7 +141,7 @@ vibe-ratchet init --global
 vibe-ratchet doctor --global
 ```
 
-全局安装会从 `PATH` 检测可用的 Agent，并在 Git 支持时注册具名的 pre-commit Hook。可以用 `--agents`、`--agent claude,agy` 或 `--git` 只选择需要的部分。CI 在项目内配置。
+全局安装默认只从 `PATH` 检测并安装可用的 Agent。需要同时注册全局 Git 具名 pre-commit Hook 时，请显式加 `--git` 或 `--all`。也可以用 `--agents`、`--agent claude,agy` 或 `--git` 只选择需要的部分。CI 仅支持项目内配置。
 
 | Agent | 用户主目录下的全局配置 |
 | --- | --- |
@@ -152,9 +152,11 @@ vibe-ratchet doctor --global
 
 同一入口同时安装了全局和项目级 Hook 时，全局 Hook 会让已接入的项目优先处理。请保留项目本地安装包，并在 Agent 中确认 Hook 信任。全局 Agent Hook 在 Git 工作树之外会跳过检查。
 
-**全局 Git Hook 需要 Git 2.54 及以上版本。** 它使用 `hook.vibe-ratchet.event` 和 `hook.vibe-ratchet.command`，可以和已有 Hook 共存。使用旧版 Git 时可在项目内运行 `vibe-ratchet init --git`。自动检测会提示并跳过不支持的全局 Git 接入，显式指定全局 `--git` 或 `--all` 则会在安装前报错。Agent Hook 可独立安装。
+**全局 Git Hook 需要 Git 2.54 及以上版本。** 它使用 `hook.vibe-ratchet.event` 和 `hook.vibe-ratchet.command`，可以和已有 Hook 共存。使用旧版 Git 时可在项目内运行 `vibe-ratchet init --git`。显式指定全局 `--git` 或 `--all` 而在旧版 Git 上运行时会在安装前报错。Agent Hook 可独立安装。
 
 具名 Hook 先于传统 Hook 文件执行。如果后续 Hook 会改写暂存区，建议使用项目级接入，让检查覆盖最终提交的内容。
+
+由于顶层全局 Git Hook 会作用于本机所有仓库（包括测试临时仓），建议用 Git 原生 `includeIf`（如 `[includeIf "gitdir:~/projects/"]`）把 Hook 限定在常用工作目录下；单仓关闭可执行 `git config hook.vibe-ratchet.enabled false`，自动化测试夹具建议设置 `GIT_CONFIG_GLOBAL=/dev/null` 和 `GIT_CONFIG_NOSYSTEM=1`。
 
 ## 项目级安装 Hook 和 CI
 
@@ -200,6 +202,8 @@ Agent 应先核实疑似生成物的构建来源，把生成的文件交给生�
 ### Git 提交和 CI
 
 项目级 pre-commit 会在已有 Shell Hook 成功后用 `--staged` 检查最终暂存区。支持仓库内的 Hook 和 Husky 的 `.husky/_` 布局。使用共享 Hook 目录或其他语言编写的 Hook 时，可在现有流程中调用 `npx --no-install vibe-ratchet --staged`。
+
+在合并提交（存在 `MERGE_HEAD`）期间，`--staged` 会跳过从合并父提交原样带入的文件，其余文件按 `max(HEAD, MERGE_HEAD)` 计算额度。若 Git 生成了 `AUTO_MERGE` 树，且暂存文件与 `AUTO_MERGE` 逐字节一致且不含冲突标记，则超限的纯三方自动合并会降级为提醒而不阻断合并提交，方便在后续独立提交中重构；手改膨胀的冲突解决与夹带的新增超限文件仍会阻断。
 
 GitHub Actions 使用 PR 的源提交和目标分支基准 SHA。GitLab 使用 MR 的差异基准和源分支提交，也支持合并结果流水线。两者都需要能读取比较所需的历史，缺少基准时会报错。
 

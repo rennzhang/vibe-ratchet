@@ -15,6 +15,7 @@ export type RatchetViolation = {
   allowed_lines: number;
   file_limit?: number;
   generated?: "header" | "bundle";
+  auto_merged?: true;
 };
 export type RatchetResult = {
   ok: boolean;
@@ -50,12 +51,19 @@ function generatedOutput(file: string, source: string): RatchetViolation["genera
       /^var \w+ = __(?:esm|commonJS)\(\{/m.test(runtime)) return "bundle";
 }
 
+function hasConflictMarkers(source: string): boolean {
+  return /^<{7}(?: |\r?$)/m.test(source) && /^={7}\r?$/m.test(source) && /^>{7}(?: |\r?$)/m.test(source);
+}
+
 export function warningMessage(item: RatchetViolation) {
   const detail = JSON.stringify(item.path) + ": " + (item.baseline_lines ?? "new") + " → " + item.lines +
     " lines (allowed " + item.allowed_lines + "). ";
   if (item.generated) {
     const evidence = item.generated === "header" ? "generator header" : "bundler runtime";
     return detail + "Generated output (" + evidence + "). Verify the source and rebuild. Do not hand-edit the output.";
+  }
+  if (item.auto_merged) {
+    return detail + "Unmodified Git auto-merge. Finish the merge commit, then refactor in a follow-up commit.";
   }
   return detail + "Consider a separate refactor.";
 }
@@ -81,17 +89,24 @@ export function inspectChanges(scope: ChangeSet, root: string, options: RatchetO
     if (lines <= cap) return [];
     const original = change.old_path ?? change.path;
     const previousCap = /^[AC?]/.test(change.status) ? undefined : budget(original);
-    return [{ change, lines, cap, original, previousCap, evidence: generatedOutput(change.path, content) }];
+    return [{
+      change, hash, lines, cap, original, previousCap,
+      evidence: generatedOutput(change.path, content),
+      conflicted: hasConflictMarkers(content),
+    }];
   });
   const base = treeFiles(root, scope.baseline, oversized.filter(item => item.previousCap !== undefined)
     .map(item => item.original));
   const mergeParentTrees = (scope.mergeParents ?? []).map(parent =>
     treeFiles(root, parent, oversized.map(item => item.change.path)),
   );
+  const autoMergeTree = scope.target === "index" && scope.autoMerge && oversized.length
+    ? treeFiles(root, scope.autoMerge, oversized.map(item => item.change.path))
+    : undefined;
   const violations: RatchetViolation[] = [];
   const warnings: RatchetViolation[] = [];
   const legacyPaths = new Set<string>();
-  for (const { change, lines, cap, original, previousCap, evidence } of oversized) {
+  for (const { change, hash, lines, cap, original, previousCap, evidence, conflicted } of oversized) {
     const baseHash = previousCap === undefined ? undefined : base.get(original);
     const basePrior = baseHash ? gitRead(root, ["cat-file", "blob", baseHash]) : undefined;
     let before: number | null = basePrior === undefined ? null : lineCount(basePrior);
@@ -114,9 +129,11 @@ export function inspectChanges(scope: ChangeSet, root: string, options: RatchetO
     const isNew = (change.status === "A" || change.status === "?") && before === null;
     let generated = evidence;
     if (generated && !isNew && !priorHadGenerated) generated = undefined;
-    const findings = generated || (legacy && mode === "safe") ? warnings : violations;
+    const autoMerged = Boolean(autoMergeTree && hash && !conflicted && autoMergeTree.get(change.path) === hash);
+    const findings = generated || autoMerged || (legacy && mode === "safe") ? warnings : violations;
     findings.push({
       ...(generated ? { generated } : {}),
+      ...(autoMerged ? { auto_merged: true as const } : {}),
       path: change.path, ...(change.old_path ? { old_path: change.old_path } : {}),
       lines, baseline_lines: before, allowed_lines: allowed, ...(cap !== limit ? { file_limit: cap } : {}),
     });

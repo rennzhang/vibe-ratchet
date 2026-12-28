@@ -102,7 +102,7 @@ function claimApproval(root: string): Set<string> | undefined {
   }
 }
 
-export function preCommit(root: string) {
+export function preCommit(root: string, origin: "global" | "project" = "project") {
   let approved: Set<string> | undefined;
   try {
     approved = claimApproval(root);
@@ -126,6 +126,9 @@ export function preCommit(root: string) {
     "Simplify hand-written code. For suspected build output, verify the generator and explain the growth. Do not edit or compact the output to pass.",
     "If an exception is needed: " + pauseForApproval,
     "Only the user should run vibe-ratchet allow-once -- <path> for the blocked file. Retry normally after confirmation.",
+    ...(origin === "global"
+      ? ["Global Git hook is active. To scope it to specific directories, use Git includeIf; to disable in one repo or isolate test fixtures, the user can set hook.vibe-ratchet.enabled=false or GIT_CONFIG_GLOBAL=/dev/null."]
+      : []),
   ];
   return { scope, result, exceptions };
 }

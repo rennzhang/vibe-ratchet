@@ -17,8 +17,8 @@ const { version } = JSON.parse(readFileSync(new URL("../../package.json", import
 type Target = Agent | "git" | typeof providers[number];
 const targets: Target[] = [...agents, "git", ...providers];
 
-function detect(root: string, global: boolean): Target[] {
-  const result: Target[] = [...agents.filter(detected), "git"];
+function detect(root: string, global: boolean, includeGit = true): Target[] {
+  const result: Target[] = [...agents.filter(detected), ...(includeGit ? ["git" as const] : [])];
   if (global) return result;
   const origin = gitRead(root, ["remote", "-v"]).split("\n").find(line => line.startsWith("origin\t")) ?? "";
   if (existsSync(path.join(root, ".github/workflows")) || /github\.com[:/]/i.test(origin)) result.push("github");
@@ -54,7 +54,14 @@ async function select(action: Action, root: string, args: string[], global: bool
   }
   if (values.all && selection.size) throw new Error("Choose --all or individual stages");
   if (selection.size) return [...selection];
-  if (global) return action === "init" || (action === "doctor" && values.all) ? detect(root, true) : [...agents, "git"];
+  if (global) {
+    if (action === "init") {
+      const defaults = detect(root, true, Boolean(values.all));
+      if (!defaults.length) throw new Error("No supported agents found on PATH. Add --git for global Git.");
+      return defaults;
+    }
+    return action === "doctor" && values.all ? detect(root, true) : [...agents, "git"];
+  }
   if (action === "uninstall" || (action === "doctor" && !values.all)) return targets;
   if (values.all) return detect(root, false);
   if (!process.stdin.isTTY) throw new Error("Choose --all, --agent <name>, --git or --ci <provider>");
@@ -192,5 +199,8 @@ export async function setup(action: Action, args: string[], root: string, global
     console.log(name + "  " + status + "  " + location(item));
   }
   if (action === "init" && selected.includes("codex")) console.log("Review and trust the new hook in Codex /hooks.");
+  if (action === "init" && global && selected.includes("git")) {
+    console.log("Global Git hook applies to every repository. Scope with Git includeIf, or disable per repo with: git config hook.vibe-ratchet.enabled false");
+  }
   return 0;
 }

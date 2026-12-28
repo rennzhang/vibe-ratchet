@@ -406,3 +406,82 @@ test("staged merge skips untouched upstream files and checks conflict resolution
   assert.equal(slipped.violations[0].path, "slipped-in.ts");
   assert.equal(slipped.violations[0].allowed_lines, 800);
 });
+
+test("staged merge warns on unmodified AUTO_MERGE three-way combines and still blocks manual edits or conflict markers", () => {
+  const middle = Array.from({ length: 749 }, (_, index) => `// body ${index + 1}`).join("\n") + "\n";
+  write("viewmodel.ts", middle);
+  write("conflict.ts", "// base\n");
+  commitAll("base");
+  const mainBranch = git("rev-parse", "--abbrev-ref", "HEAD").trim();
+
+  // Feature branch stays compliant: 749 + 13 = 762 lines (top edit).
+  git("checkout", "-b", "feature");
+  write("viewmodel.ts", source(13) + middle);
+  write("conflict.ts", "// feature\n");
+  commitAll("feature");
+
+  // Upstream grows the same file past 800: 749 + 56 = 805 lines (bottom edit).
+  git("checkout", mainBranch);
+  write("viewmodel.ts", middle + source(56));
+  write("conflict.ts", "// upstream\n");
+  commitAll("upstream");
+
+  git("checkout", "feature");
+  const merge = spawnSync("git", ["merge", mainBranch], { cwd: root, encoding: "utf8" });
+  assert.notEqual(merge.status, 0, "conflict.ts should pause the merge");
+
+  const hasAutoMerge = spawnSync("git", ["rev-parse", "--verify", "AUTO_MERGE^{tree}"], { cwd: root }).status === 0;
+  if (!hasAutoMerge) return;
+
+  // 1. Resolve conflict.ts; viewmodel.ts (762 + 805 -> 818) matches AUTO_MERGE verbatim -> WARN (exit 0).
+  write("conflict.ts", "// resolved\n");
+  git("add", "conflict.ts");
+  const clean = check("--staged");
+  assert.equal(clean.status, 0, JSON.stringify(clean));
+  assert.equal(clean.violations.length, 0);
+  assert.equal(clean.warnings.length, 1);
+  assert.equal(clean.warnings[0].path, "viewmodel.ts");
+  assert.equal(clean.warnings[0].lines, 818);
+  assert.equal(clean.warnings[0].allowed_lines, 805);
+  assert.equal(clean.warnings[0].auto_merged, true);
+
+  // Working tree check does not use AUTO_MERGE downgrade.
+  const worktree = check();
+  assert.equal(worktree.status, 1);
+  assert.equal(worktree.violations[0].path, "viewmodel.ts");
+
+  // 2. Hand-editing the auto-merged file breaks the AUTO_MERGE match -> BLOCKED.
+  const autoMergedContent = git("show", ":viewmodel.ts");
+  write("viewmodel.ts", autoMergedContent + "\n// extra manual line\n");
+  git("add", "viewmodel.ts");
+  const edited = check("--staged");
+  assert.equal(edited.status, 1);
+  assert.equal(edited.violations[0].path, "viewmodel.ts");
+
+  // 3. Staging an oversized conflict file verbatim from AUTO_MERGE (with conflict markers) is still BLOCKED.
+  git("merge", "--abort");
+  git("checkout", "feature");
+  write("big-conflict.ts", source(405));
+  commitAll("feature conflict");
+  git("checkout", mainBranch);
+  write("big-conflict.ts", Array.from({ length: 405 }, (_, i) => `// upstream ${i + 1}`).join("\n") + "\n");
+  commitAll("upstream conflict");
+  git("checkout", "feature");
+  const merge2 = spawnSync("git", ["merge", mainBranch], { cwd: root, encoding: "utf8" });
+  assert.notEqual(merge2.status, 0);
+  // Force-stage the exact AUTO_MERGE conflicted content (with <<<<<<< / ======= / >>>>>>>).
+  write("conflict.ts", "// resolved\n");
+  git("add", "conflict.ts", "big-conflict.ts");
+  const rawConflict = check("--staged");
+  assert.equal(rawConflict.status, 1);
+  assert.equal(rawConflict.violations[0].path, "big-conflict.ts");
+
+  // 4. After resolving big-conflict.ts and committing the clean auto-merge, CI --base still enforces the ratchet against upstream.
+  write("big-conflict.ts", "// resolved\n");
+  git("add", "big-conflict.ts");
+  git("commit", "-qm", "merge upstream");
+  const ci = check("--base", mainBranch);
+  assert.equal(ci.status, 1);
+  assert.equal(ci.violations[0].path, "viewmodel.ts");
+  assert.equal(ci.violations[0].lines, 818);
+});

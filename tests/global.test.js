@@ -189,7 +189,11 @@ test("named Git hook coexists with a custom hook, checks the first index, and yi
   write("repo/first.ts", "a\n".repeat(801));
   git("add", "first.ts");
   write("repo/first.ts", "a\n");
-  assert.match(run("git", ["commit", "-qm", "too large"], 1), /801 lines/);
+  const blocked = run("git", ["commit", "-qm", "too large"], 1);
+  assert.match(blocked, /801 lines/);
+  assert.match(blocked, /includeIf/);
+  assert.match(blocked, /hook\.vibe-ratchet\.enabled=false/);
+  assert.match(blocked, /GIT_CONFIG_GLOBAL=\/dev\/null/);
   git("add", "first.ts");
   assert.match(git("commit", "-qm", "first"), /keep/);
   installLocal("--git");
@@ -200,6 +204,29 @@ test("named Git hook coexists with a custom hook, checks the first index, and yi
   assert.equal(git("config", "core.hooksPath").trim(), ".githooks");
   assert.doesNotMatch(git("hook", "list", "pre-commit"), /vibe-ratchet/);
   local("doctor", "--git");
+});
+
+test("bare init --global installs only detected agents and requires --git or --all for global Git", t => {
+  const { home, write, git, run, env } = fixture(t);
+  const binDir = path.join(home, "bin");
+  mkdirSync(binDir, { recursive: true });
+  write("bin/codex", "#!/bin/sh\nexit 0\n", 0o755);
+  const isolatedEnv = { ...env, PATH: binDir + path.delimiter + env.PATH };
+  const exec = (args, status = 0) => {
+    const result = spawnSync(process.execPath, [cli, ...args], { cwd: home, env: isolatedEnv, encoding: "utf8" });
+    assert.equal(result.status, status, result.stderr + result.stdout);
+    return result.stdout + result.stderr;
+  };
+  const out = exec(["init", "--global"]);
+  assert.match(out, /^codex\s+installed/m);
+  assert.doesNotMatch(out, /^git\s+installed/m);
+  run("git", ["config", "--global", "--get-regexp", "^hook\\.vibe-ratchet\\."], 1);
+  if (git("help", "--config").includes("hook.<friendly-name>.event")) {
+    const withAll = exec(["init", "--global", "--all"]);
+    assert.match(withAll, /^git\s+installed/m);
+    assert.match(withAll, /includeIf/);
+    assert.match(git("hook", "list", "pre-commit"), /vibe-ratchet/);
+  }
 });
 
 // Exercise the real CLI prompt with terminal streams in an isolated child.
