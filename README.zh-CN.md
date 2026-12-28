@@ -156,7 +156,7 @@ vibe-ratchet doctor --global
 
 具名 Hook 先于传统 Hook 文件执行。如果后续 Hook 会改写暂存区，建议使用项目级接入，让检查覆盖最终提交的内容。
 
-由于顶层全局 Git Hook 会作用于本机所有仓库（包括测试临时仓），建议用 Git 原生 `includeIf`（如 `[includeIf "gitdir:~/projects/"]`）把 Hook 限定在常用工作目录下；单仓关闭可执行 `git config hook.vibe-ratchet.enabled false`，自动化测试夹具建议设置 `GIT_CONFIG_GLOBAL=/dev/null` 和 `GIT_CONFIG_NOSYSTEM=1`。
+由于顶层全局 Git Hook 会作用于本机所有仓库（包括测试临时仓），建议用 Git 原生 `includeIf`（如 `[includeIf "gitdir:~/projects/"]`）把 Hook 限定在常用工作目录下；单仓关闭可执行 `git config hook.vibe-ratchet.enabled false`，自动化测试夹具建议设置 `GIT_CONFIG_GLOBAL=/dev/null` 和 `GIT_CONFIG_NOSYSTEM=1`。`doctor --global` 会识别有效的 `includeIf` 目标文件（并在命令路径过期或与顶层重复定义时标记为 `drift`）；`init --global --git` 与 `uninstall --global` 不会覆盖或删改用户手写的 `includeIf` 配置。
 
 ## 项目级安装 Hook 和 CI
 

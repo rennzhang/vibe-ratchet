@@ -229,6 +229,63 @@ test("bare init --global installs only detected agents and requires --git or --a
   }
 });
 
+test("doctor --global recognizes includeIf Git hooks, flags drift or duplicates, and init/uninstall leave them intact", t => {
+  const { home, write, git, global, run } = fixture(t);
+  if (!git("help", "--config").includes("hook.<friendly-name>.event")) return;
+  // Install top-level once to capture the exact canonical command line, then move it to an includeIf file.
+  global("init", "--git");
+  const cmd = git("config", "--global", "--get", "hook.vibe-ratchet.command").trim();
+  global("uninstall", "--git");
+
+  const hookFile = write(".config/vibe-ratchet/gitconfig", [
+    '[hook "vibe-ratchet"]',
+    "\tcommand = " + cmd,
+    "\tevent = pre-commit",
+    "",
+  ].join("\n"));
+  write(".gitconfig-work", "[user]\n\tname = Work\n");
+  write(".gitconfig", [
+    '[includeIf "gitdir:~/work/"]',
+    "\tpath = ~/.gitconfig-work",
+    '[includeIf "gitdir:~/missing/"]',
+    "\tpath = ~/.gitconfig-does-not-exist",
+    '[includeIf "gitdir:~/personal/"]',
+    "\tpath = ~/.config/vibe-ratchet/gitconfig",
+    '[includeIf "gitdir:~/work/"]',
+    "\tpath = .config/vibe-ratchet/gitconfig",
+    "",
+  ].join("\n"));
+
+  // 1. doctor --global and doctor --global --git report installed with deduplicated includeIf scopes.
+  const docAll = global("doctor");
+  assert.match(docAll, /^git\s+installed\s+\.config[\\/]vibe-ratchet[\\/]gitconfig \(includeIf: gitdir:~\/personal\/, gitdir:~\/work\/\)/m);
+  const docGit = global("doctor", "--git");
+  assert.match(docGit, /^git\s+installed\s+\.config[\\/]vibe-ratchet[\\/]gitconfig/m);
+
+  // 2. init --global --git does not write a duplicate top-level hook into ~/.gitconfig.
+  const initOut = global("init", "--git");
+  assert.match(initOut, /already configured via includeIf/);
+  run("git", ["config", "--global", "--get-regexp", "^hook\\.vibe-ratchet\\."], 1);
+
+  // 3. uninstall --global skips manual includeIf without deleting the file.
+  const uninstallOut = global("uninstall");
+  assert.match(uninstallOut, /^git\s+manual\s+\.config[\\/]vibe-ratchet[\\/]gitconfig/m);
+  assert.match(uninstallOut, /Skipped manually configured includeIf Git hook/);
+  assert.ok(existsSync(hookFile));
+
+  // 4. Stale command inside the includeIf target reports drift and blocks init.
+  const validContent = readFileSync(hookFile, "utf8");
+  writeFileSync(hookFile, validContent.replace("hook git --global", "hook git --stale"));
+  assert.match(run(process.execPath, [cli, "doctor", "--global", "--git"], 1, home), /^git\s+drift\s+\.config[\\/]vibe-ratchet[\\/]gitconfig/m);
+  assert.match(run(process.execPath, [cli, "init", "--global", "--git"], 2, home), /modified/);
+
+  // 5. Restoring valid includeIf plus adding a top-level hook reports duplicate drift.
+  writeFileSync(hookFile, validContent);
+  git("config", "--global", "hook.vibe-ratchet.command", cmd);
+  git("config", "--global", "hook.vibe-ratchet.event", "pre-commit");
+  assert.match(run(process.execPath, [cli, "doctor", "--global", "--git"], 1, home), /^git\s+drift\s+git config --global hook\.vibe-ratchet \(duplicates /m);
+});
+
 // Exercise the real CLI prompt with terminal streams in an isolated child.
 function confirmOnce(repo, names, answer = "yes") {
   const script = [

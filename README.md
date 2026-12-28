@@ -114,7 +114,7 @@ Global handlers defer to a matching managed project integration. Keep project ho
 
 Global Git setup uses `hook.vibe-ratchet.event` and `hook.vibe-ratchet.command` alongside existing hooks. Git introduced named hooks in 2.54. Older Git clients require project setup for Git hooks. Agent setup works independently. Explicit `--git` or `--all` fails before installation when Git lacks named hooks. Named hooks run before the traditional hook file, so use the project integration when a later hook rewrites the index.
 
-Because global Git hooks apply to every repository on the machine—including temporary test repositories—prefer scoping them to your workspace directories with Git's native `includeIf` (for example, `[includeIf "gitdir:~/projects/"]`), disabling per repository with `git config hook.vibe-ratchet.enabled false`, and isolating automated Git test fixtures with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`.
+Because global Git hooks apply to every repository on the machine—including temporary test repositories—prefer scoping them to your workspace directories with Git's native `includeIf` (for example, `[includeIf "gitdir:~/projects/"]`), disabling per repository with `git config hook.vibe-ratchet.enabled false`, and isolating automated Git test fixtures with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`. `doctor --global` recognizes valid `includeIf` targets (and flags stale paths or top-level duplicates as `drift`), while `init --global --git` and `uninstall --global` leave manually configured `includeIf` files intact.
 
 ## Install project integrations
 

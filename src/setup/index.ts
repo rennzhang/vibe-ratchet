@@ -195,12 +195,20 @@ export async function setup(action: Action, args: string[], root: string, global
   const git = global ? stages.find(stage => stage.name === "git")?.item : undefined;
   apply(root, action, stages.map(({ item }) => item).filter(item => item !== git), git);
   for (const { name, item } of stages) {
-    const status = action === "init" ? "installed" : "removed";
+    const external = "external" in item && item.external;
+    const status = action === "init" ? "installed" : external ? "manual" : "removed";
     console.log(name + "  " + status + "  " + location(item));
   }
   if (action === "init" && selected.includes("codex")) console.log("Review and trust the new hook in Codex /hooks.");
   if (action === "init" && global && selected.includes("git")) {
-    console.log("Global Git hook applies to every repository. Scope with Git includeIf, or disable per repo with: git config hook.vibe-ratchet.enabled false");
+    if (git && "external" in git && git.external) {
+      console.log("Global Git hook is already configured via includeIf; top-level ~/.gitconfig was not modified.");
+    } else {
+      console.log("Global Git hook applies to every repository. Scope with Git includeIf, or disable per repo with: git config hook.vibe-ratchet.enabled false");
+    }
+  }
+  if (action === "uninstall" && global && git && "external" in git && git.external) {
+    console.log("Skipped manually configured includeIf Git hook. Remove it from your Git config file if you want to disable it.");
   }
   return 0;
 }
